@@ -28,6 +28,25 @@ pub fn build(b: *std.Build) void {
         "Bundle directory with lib/ and include/ for libssh cross-compilation (bypasses pkg-config)",
     );
 
+    // Generate build version string at configure time.
+    // Format: "<version> build <YYYYMMDDTHHMMSS>"
+    // <version> is "git describe --tags" — e.g. "v0.3-alpha3" (on tag) or
+    // "v0.3-alpha3-14-g1a2b3c4" (commits past tag). Falls back to "off-tree"
+    // when building outside a git checkout (e.g. release tarball, vendored copy).
+    const git_describe_trimmed = blk: {
+        const result = std.process.Child.run(.{
+            .allocator = b.allocator,
+            .argv = &.{ "git", "describe", "--tags", "--always" },
+        }) catch break :blk "off-tree";
+        if (result.term != .Exited or result.term.Exited != 0) break :blk "off-tree";
+        break :blk std.mem.trimRight(u8, result.stdout, "\n\r");
+    };
+    const build_timestamp = b.run(&.{ "date", "-u", "+%Y%m%dT%H%M%S" });
+    const build_version = b.fmt("{s} build {s}", .{
+        git_describe_trimmed,
+        std.mem.trimRight(u8, build_timestamp, "\n\r"),
+    });
+
     const main_mod = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -35,6 +54,10 @@ pub fn build(b: *std.Build) void {
     });
     main_mod.addImport("yaml", yaml_mod);
     main_mod.addImport("vaxis", vaxis_mod);
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "build_version", build_version);
+    main_mod.addOptions("build_config", build_options);
 
     // Run step
     const exe = b.addExecutable(.{

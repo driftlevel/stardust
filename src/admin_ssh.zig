@@ -21,6 +21,7 @@
 /// host; the CI release workflow will need updating accordingly.
 const std = @import("std");
 const vaxis = @import("vaxis");
+const build_config = @import("build_config");
 const config_mod = @import("./config.zig");
 const state_mod = @import("./state.zig");
 const dhcp_mod = @import("./dhcp.zig");
@@ -5992,6 +5993,16 @@ fn renderSettingsTab(server: *AdminServer, state: *TuiState, win: vaxis.Window, 
             lc += 1;
         }
     }
+
+    // About section (always shown, read-only).
+    lines_buf[lc] = .{ .label = "", .value = "", .is_section = false, .edit_idx = null };
+    lc += 1;
+    lines_buf[lc] = .{ .label = "-- About --", .value = "", .is_section = true, .edit_idx = null };
+    lc += 1;
+    lines_buf[lc] = .{ .label = "Version", .value = build_config.build_version, .is_section = false, .edit_idx = null };
+    lc += 1;
+    lines_buf[lc] = .{ .label = "GitHub", .value = "https://github.com/driftlevel/stardust", .is_section = false, .edit_idx = null };
+    lc += 1;
 
     // Populate the line-to-edit mapping for handleSettingsClick.
     state.settings_line_to_edit = [_]?u8{null} ** 40;

@@ -54,6 +54,10 @@ jobs:
     name: Build ${{ matrix.zig_target }}
     needs: changelog
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # required for Sigstore OIDC (attest-build-provenance)
+      attestations: write
     strategy:
       matrix:
         include:
@@ -183,6 +187,11 @@ jobs:
             "stage/usr/share/stardust/selinux/stardust.fc=/usr/share/stardust/selinux/stardust.fc" \
             "stage/usr/share/stardust/selinux/stardust.if=/usr/share/stardust/selinux/stardust.if"
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -201,6 +210,14 @@ jobs:
         with:
           merge-multiple: true
           path: dist/
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          # Sort filenames so the checksum file is deterministic across re-runs.
+          sha256sum $(ls | sort) > SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
