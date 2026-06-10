@@ -640,6 +640,9 @@ const PoolForm = struct {
     dns_update_enable: bool = false,
     dns_update_server_buf: [64]u8 = [_]u8{0} ** 64,
     dns_update_server_len: usize = 0,
+    // u16 max = 65535 (5 chars); leave room for editing.
+    dns_update_port_buf: [6]u8 = [_]u8{0} ** 6,
+    dns_update_port_len: usize = 0,
     dns_update_zone_buf: [64]u8 = [_]u8{0} ** 64,
     dns_update_zone_len: usize = 0,
     dns_update_key_name_buf: [64]u8 = [_]u8{0} ** 64,
@@ -3055,6 +3058,7 @@ const pool_field_meta = [_]PoolFieldMeta{
     .{ .label = "Zone" }, // 12
     .{ .label = "Key Name", .sensitive = true }, // 13
     .{ .label = "Key File", .sensitive = true }, // 14
+    .{ .label = "Port" }, // 15 — DNS UPDATE port (default 53)
 };
 
 /// A single item in the unified pool form layout.  The layout array drives
@@ -3095,6 +3099,7 @@ const pool_layout = [_]PoolLayoutItem{
     .{ .kind = .section, .label = "DNS Updates" },
     .{ .kind = .field, .field_idx = 10 }, // DNS Upd Enable
     .{ .kind = .field, .field_idx = 11 }, // DNS Upd Server
+    .{ .kind = .field, .field_idx = 15 }, // DNS Upd Port
     .{ .kind = .field, .field_idx = 12 }, // DNS Upd Zone
     .{ .kind = .field, .field_idx = 13 }, // DNS Upd Key Name
     .{ .kind = .field, .field_idx = 14 }, // DNS Upd Key File
@@ -3124,6 +3129,7 @@ fn poolFormFieldVal(form: *const PoolForm, idx: u8) []const u8 {
         12 => form.dns_update_zone_buf[0..form.dns_update_zone_len],
         13 => form.dns_update_key_name_buf[0..form.dns_update_key_name_len],
         14 => form.dns_update_key_file_buf[0..form.dns_update_key_file_len],
+        15 => form.dns_update_port_buf[0..form.dns_update_port_len],
         else => "",
     };
 }
@@ -3146,6 +3152,7 @@ fn poolFormFieldBuf(form: *PoolForm, idx: u8) ?struct { buf: []u8, len: *usize }
         12 => .{ .buf = &form.dns_update_zone_buf, .len = &form.dns_update_zone_len },
         13 => .{ .buf = &form.dns_update_key_name_buf, .len = &form.dns_update_key_name_len },
         14 => .{ .buf = &form.dns_update_key_file_buf, .len = &form.dns_update_key_file_len },
+        15 => .{ .buf = &form.dns_update_port_buf, .len = &form.dns_update_port_len },
         else => null,
     };
 }
@@ -3264,6 +3271,11 @@ fn populatePoolForm(form: *PoolForm, pool: *const config_mod.PoolConfig) void {
 
     form.dns_update_enable = pool.dns_update.enable;
     copyField(&form.dns_update_server_buf, &form.dns_update_server_len, pool.dns_update.server);
+    {
+        // Format port as decimal into the form buffer.
+        const written = std.fmt.bufPrint(&form.dns_update_port_buf, "{d}", .{pool.dns_update.port}) catch &[_]u8{};
+        form.dns_update_port_len = written.len;
+    }
     copyField(&form.dns_update_zone_buf, &form.dns_update_zone_len, pool.dns_update.zone);
     copyField(&form.dns_update_key_name_buf, &form.dns_update_key_name_len, pool.dns_update.key_name);
     copyField(&form.dns_update_key_file_buf, &form.dns_update_key_file_len, pool.dns_update.key_file);
@@ -3407,6 +3419,15 @@ fn copyField(buf: anytype, len: *usize, src: []const u8) void {
     const n = @min(src.len, buf.len);
     @memcpy(buf[0..n], src[0..n]);
     len.* = n;
+}
+
+/// Parse the DNS UPDATE port out of a form text field.
+/// Empty / non-numeric / 0 / out-of-range values fall back to 53 (standard DNS).
+fn parsePortField(s: []const u8) u16 {
+    if (s.len == 0) return 53;
+    const p = std.fmt.parseInt(u16, s, 10) catch return 53;
+    if (p == 0) return 53;
+    return p;
 }
 
 // ---- Pool list tab ----
@@ -3811,6 +3832,7 @@ fn renderPoolDetail(server: *AdminServer, state: *TuiState, win: vaxis.Window, f
             12 => if (pool.dns_update.zone.len > 0) pool.dns_update.zone else "\xe2\x80\x94",
             13 => if (pool.dns_update.key_name.len > 0) pool.dns_update.key_name else "\xe2\x80\x94",
             14 => if (pool.dns_update.key_file.len > 0) pool.dns_update.key_file else "\xe2\x80\x94",
+            15 => std.fmt.allocPrint(fa, "{d}", .{pool.dns_update.port}) catch "?",
             else => "\xe2\x80\x94",
         };
         const line = std.fmt.allocPrint(fa, "  {s:<18} {s}", .{ meta.label, val }) catch "";
@@ -4901,6 +4923,12 @@ fn validatePoolForm(form: *PoolForm) ?[]const u8 {
         if (!is_ip and !isValidDomainName(val)) return "DNS update server: invalid IP or domain";
     }
 
+    // DNS Update Port (field 15): optional, must be 1-65535. Empty = default 53.
+    if (form.dns_update_port_len > 0) {
+        const port_val = std.fmt.parseInt(u16, form.dns_update_port_buf[0..form.dns_update_port_len], 10) catch return "DNS update port: must be 1-65535";
+        if (port_val == 0) return "DNS update port: must be >= 1";
+    }
+
     // DNS Update Zone (field 12): optional, validate as domain name.
     if (form.dns_update_zone_len > 0) {
         if (!isValidDomainName(form.dns_update_zone_buf[0..form.dns_update_zone_len]))
@@ -5467,6 +5495,7 @@ fn buildPoolFromFormInner(
     pool.dns_update = .{
         .enable = form.dns_update_enable,
         .server = dns_server,
+        .port = parsePortField(form.dns_update_port_buf[0..form.dns_update_port_len]),
         .zone = dns_zone,
         .rev_zone = dns_rev_zone,
         .key_name = dns_key_name,
@@ -5728,6 +5757,7 @@ fn applyFormToPool(allocator: std.mem.Allocator, pool: *config_mod.PoolConfig, f
 
     pool.dns_update.enable = form.dns_update_enable;
     replaceStr(allocator, &pool.dns_update.server, form.dns_update_server_buf[0..form.dns_update_server_len]);
+    pool.dns_update.port = parsePortField(form.dns_update_port_buf[0..form.dns_update_port_len]);
     replaceStr(allocator, &pool.dns_update.zone, form.dns_update_zone_buf[0..form.dns_update_zone_len]);
     replaceStr(allocator, &pool.dns_update.key_name, form.dns_update_key_name_buf[0..form.dns_update_key_name_len]);
     replaceStr(allocator, &pool.dns_update.key_file, form.dns_update_key_file_buf[0..form.dns_update_key_file_len]);
@@ -9268,15 +9298,15 @@ test "PoolForm: REGULAR_FIELD_COUNT matches pool_field_meta length" {
 
 test "PoolForm: totalFields accounts for all inline sections" {
     var form = PoolForm{};
-    // No entries: 15 regular + 9 [+] buttons (DS,DNS,Log,NTP,WINS,TFTP,Route,Option,MacClass) = 24
-    try std.testing.expectEqual(@as(u8, 24), form.totalFields());
+    // No entries: 16 regular + 9 [+] buttons (DS,DNS,Log,NTP,WINS,TFTP,Route,Option,MacClass) = 25
+    try std.testing.expectEqual(@as(u8, 25), form.totalFields());
     form.domain_search_count = 1;
     form.dns_servers_count = 2;
     form.route_count = 2;
     form.option_count = 3;
     form.mac_class_count = 1;
-    // 15 + 9 + 1 + 2 + 2 + 3 + 1 = 33
-    try std.testing.expectEqual(@as(u8, 33), form.totalFields());
+    // 16 + 9 + 1 + 2 + 2 + 3 + 1 = 34
+    try std.testing.expectEqual(@as(u8, 34), form.totalFields());
 }
 
 test "PoolForm: fieldPosition helpers" {
@@ -9287,7 +9317,7 @@ test "PoolForm: fieldPosition helpers" {
     form.option_count = 1;
     // Layout: 6 Network, Domain Name, [+]DS+1, [+]DNS+2, [+]WINS,
     // Time Offset, [+]NTP, [+]Log, HTTP Boot URL, TFTP Boot File, [+]TFTP,
-    // 5 DNS Update, [+]Routes+2, [+]Options+1.
+    // 6 DNS Update, [+]Routes+2, [+]Options+1.
     try std.testing.expectEqual(@as(u8, 7), form.fieldPosition(.domain_search, .add_button));
     try std.testing.expectEqual(@as(u8, 8), form.fieldPosition(.domain_search, .first_entry));
     try std.testing.expectEqual(@as(u8, 9), form.fieldPosition(.dns, .add_button));
@@ -9296,10 +9326,10 @@ test "PoolForm: fieldPosition helpers" {
     try std.testing.expectEqual(@as(u8, 14), form.fieldPosition(.ntp, .add_button));
     try std.testing.expectEqual(@as(u8, 15), form.fieldPosition(.log, .add_button));
     try std.testing.expectEqual(@as(u8, 18), form.fieldPosition(.tftp, .add_button));
-    try std.testing.expectEqual(@as(u8, 24), form.fieldPosition(.routes, .add_button));
-    try std.testing.expectEqual(@as(u8, 25), form.fieldPosition(.routes, .first_entry));
-    try std.testing.expectEqual(@as(u8, 27), form.fieldPosition(.options, .add_button));
-    try std.testing.expectEqual(@as(u8, 28), form.fieldPosition(.options, .first_entry));
+    try std.testing.expectEqual(@as(u8, 25), form.fieldPosition(.routes, .add_button));
+    try std.testing.expectEqual(@as(u8, 26), form.fieldPosition(.routes, .first_entry));
+    try std.testing.expectEqual(@as(u8, 28), form.fieldPosition(.options, .add_button));
+    try std.testing.expectEqual(@as(u8, 29), form.fieldPosition(.options, .first_entry));
 }
 
 test "buildRoutesFromForm: empty routes" {

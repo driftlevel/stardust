@@ -652,6 +652,15 @@ fn parseOnePool(allocator: std.mem.Allocator, pool_map: anytype) !?PoolConfig {
                     pool.dns_update.server = try allocator.dupe(u8, s);
                 }
             }
+            if (m.get("port")) |sv| {
+                if (sv.asScalar()) |s| {
+                    if (std.fmt.parseInt(u16, s, 10)) |p| {
+                        if (p > 0) pool.dns_update.port = p;
+                    } else |_| {
+                        std.log.warn("config: pool dns_update.port '{s}' is not a valid u16, keeping {d}", .{ s, pool.dns_update.port });
+                    }
+                }
+            }
             if (m.get("zone")) |sv| {
                 if (sv.asScalar()) |s| {
                     allocator.free(pool.dns_update.zone);
@@ -1461,6 +1470,9 @@ fn hashPoolIntoSha256(h: *Sha256, pool: *const PoolConfig) void {
     // -- DNS Update config --
     h.update(&[1]u8{@intFromBool(pool.dns_update.enable)});
     h.update(pool.dns_update.server);
+    var dns_port_bytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &dns_port_bytes, pool.dns_update.port, .big);
+    h.update(&dns_port_bytes);
     h.update(pool.dns_update.zone);
     h.update(pool.dns_update.key_name);
     h.update(pool.dns_update.key_file);
@@ -2781,4 +2793,59 @@ test "validatePoolFields: domain_search invalid entries removed" {
     try std.testing.expectEqual(@as(usize, 2), pool.domain_search.len);
     try std.testing.expectEqualStrings("example.com", pool.domain_search[0]);
     try std.testing.expectEqualStrings("local.lan", pool.domain_search[1]);
+}
+
+test "parseOnePool: dns_update.port defaults to 53" {
+    const alloc = std.testing.allocator;
+    const yaml_text =
+        \\- subnet: "192.168.1.0/24"
+        \\  router: "192.168.1.1"
+        \\  dns_servers: ["8.8.8.8"]
+        \\  dns_update:
+        \\    enable: true
+        \\    server: "10.0.0.5"
+        \\    zone: "example.com"
+        \\
+    ;
+    var pool = try parsePoolFromYaml(alloc, yaml_text);
+    defer pool.deinit(alloc);
+    try std.testing.expectEqualStrings("10.0.0.5", pool.dns_update.server);
+    try std.testing.expectEqual(@as(u16, 53), pool.dns_update.port);
+}
+
+test "parseOnePool: dns_update separate port field" {
+    const alloc = std.testing.allocator;
+    const yaml_text =
+        \\- subnet: "192.168.1.0/24"
+        \\  router: "192.168.1.1"
+        \\  dns_servers: ["8.8.8.8"]
+        \\  dns_update:
+        \\    enable: true
+        \\    server: "10.0.0.5"
+        \\    port: 5353
+        \\    zone: "example.com"
+        \\
+    ;
+    var pool = try parsePoolFromYaml(alloc, yaml_text);
+    defer pool.deinit(alloc);
+    try std.testing.expectEqualStrings("10.0.0.5", pool.dns_update.server);
+    try std.testing.expectEqual(@as(u16, 5353), pool.dns_update.port);
+}
+
+test "parseOnePool: dns_update.port=0 ignored, default kept" {
+    const alloc = std.testing.allocator;
+    const yaml_text =
+        \\- subnet: "192.168.1.0/24"
+        \\  router: "192.168.1.1"
+        \\  dns_servers: ["8.8.8.8"]
+        \\  dns_update:
+        \\    enable: true
+        \\    server: "10.0.0.5"
+        \\    port: 0
+        \\    zone: "example.com"
+        \\
+    ;
+    var pool = try parsePoolFromYaml(alloc, yaml_text);
+    defer pool.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 53), pool.dns_update.port);
 }

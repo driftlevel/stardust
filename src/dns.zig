@@ -13,6 +13,9 @@ pub const Error = error{
 pub const Config = struct {
     enable: bool,
     server: []const u8,
+    /// UDP port for DNS UPDATE messages. Defaults to 53 (standard DNS).
+    /// Configurable via separate `port:` YAML field or `host:port` syntax in `server:`.
+    port: u16 = 53,
     zone: []const u8,
     /// Reverse zone derived from pool subnet (e.g. "111.168.192.in-addr.arpa" for 192.168.111.0/24).
     /// Computed automatically; not user-configured.
@@ -95,19 +98,20 @@ pub const DNSUpdater = struct {
         var fwd_buf: [1024]u8 = undefined;
         var fwd_len = try buildForwardUpdate(&fwd_buf, self.config.zone, hostname, ip, self.config.lease_time, add);
         if (self.tsig_key) |key| fwd_len = try signTsig(&fwd_buf, fwd_len, &key, self.config.key_name);
-        try sendUpdate(self.config.server, fwd_buf[0..fwd_len]);
+        try sendUpdate(self.config.server, self.config.port, fwd_buf[0..fwd_len]);
 
         // Reverse UPDATE: PTR record → reverse zone (e.g. "111.168.192.in-addr.arpa")
         var rev_buf: [1024]u8 = undefined;
         var rev_len = try buildReverseUpdate(&rev_buf, self.config.rev_zone, self.config.zone, hostname, ip, self.config.lease_time, add);
         if (self.tsig_key) |key| rev_len = try signTsig(&rev_buf, rev_len, &key, self.config.key_name);
-        try sendUpdate(self.config.server, rev_buf[0..rev_len]);
+        try sendUpdate(self.config.server, self.config.port, rev_buf[0..rev_len]);
 
-        log_v.debug("DNS: {s} A+PTR {s} {f} → {s}", .{
+        log_v.debug("DNS: {s} A+PTR {s} {f} -> {s}:{d}", .{
             if (add) "added" else "removed",
             ip_str,
             util.escapedStr(hostname),
             self.config.server,
+            self.config.port,
         });
     }
 };
@@ -471,10 +475,10 @@ fn signTsig(msg_buf: []u8, msg_len: usize, key: *const TsigKey, key_name: []cons
 }
 
 // ---------------------------------------------------------------------------
-// DNS transport (UDP, port 53)
+// DNS transport (UDP, default port 53)
 // ---------------------------------------------------------------------------
 
-fn sendUpdate(server: []const u8, msg: []const u8) !void {
+fn sendUpdate(server: []const u8, port: u16, msg: []const u8) !void {
     const server_ip = parseIpv4Local(server) catch {
         std.log.warn("DNS: cannot parse server address '{s}'", .{server});
         return error.InvalidConfig;
@@ -498,7 +502,7 @@ fn sendUpdate(server: []const u8, msg: []const u8) !void {
 
     const dst = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, 53),
+        .port = std.mem.nativeToBig(u16, port),
         .addr = @bitCast(server_ip),
     };
     _ = try std.posix.sendto(sock, msg, 0, @ptrCast(&dst), @sizeOf(std.posix.sockaddr.in));
@@ -509,7 +513,7 @@ fn sendUpdate(server: []const u8, msg: []const u8) !void {
     var src_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
     const n = std.posix.recvfrom(sock, &resp, 0, @ptrCast(&src), &src_len) catch |err| {
         if (err == error.WouldBlock) {
-            std.log.warn("DNS: update timed out (no response from {s})", .{server});
+            std.log.warn("DNS: update timed out (no response from {s}:{d})", .{ server, port });
             return;
         }
         return err;

@@ -170,6 +170,10 @@ pub fn renderPool(w: anytype, pool: *const config_mod.PoolConfig) !void {
         if (pool.dns_update.server.len > 0) {
             try w.print("      server: {s}\n", .{pool.dns_update.server});
         }
+        // Only emit port when non-default (53 is standard DNS).
+        if (pool.dns_update.port != 53) {
+            try w.print("      port: {d}\n", .{pool.dns_update.port});
+        }
         if (pool.dns_update.zone.len > 0) {
             try w.print("      zone: {s}\n", .{pool.dns_update.zone});
         }
@@ -1732,4 +1736,57 @@ test "renderPool round-trip via parsePoolFromYaml minimal pool" {
     try std.testing.expectEqual(@as(i64, 0), parsed.config_version);
     try std.testing.expectEqual(@as(usize, 0), parsed.reservations.len);
     try std.testing.expectEqual(@as(usize, 0), parsed.static_routes.len);
+}
+
+test "renderPool: dns_update default port 53 omitted from YAML" {
+    const allocator = std.testing.allocator;
+    const yaml_src =
+        \\- subnet: "192.168.1.0/24"
+        \\  router: "192.168.1.1"
+        \\  dns_servers: ["8.8.8.8"]
+        \\  dns_update:
+        \\    enable: true
+        \\    server: "10.0.0.5"
+        \\    zone: "example.com"
+        \\    key_name: "k"
+        \\    key_file: "k.key"
+        \\
+    ;
+    var pool = try config_mod.parsePoolFromYaml(allocator, yaml_src);
+    defer pool.deinit(allocator);
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(allocator);
+    try renderPool(buf.writer(allocator), &pool);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "dns_update:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "server: 10.0.0.5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "port:") == null);
+}
+
+test "renderPool: dns_update non-default port emitted, round-trips" {
+    const allocator = std.testing.allocator;
+    const yaml_src =
+        \\- subnet: "192.168.1.0/24"
+        \\  router: "192.168.1.1"
+        \\  dns_servers: ["8.8.8.8"]
+        \\  dns_update:
+        \\    enable: true
+        \\    server: "10.0.0.5"
+        \\    port: 5353
+        \\    zone: "example.com"
+        \\    key_name: "k"
+        \\    key_file: "k.key"
+        \\
+    ;
+    var pool = try config_mod.parsePoolFromYaml(allocator, yaml_src);
+    defer pool.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 5353), pool.dns_update.port);
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(allocator);
+    try renderPool(buf.writer(allocator), &pool);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "port: 5353") != null);
+
+    // Round-trip back through parser to confirm the emitted value is read back.
+    var pool2 = try config_mod.parsePoolFromYaml(allocator, buf.items);
+    defer pool2.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 5353), pool2.dns_update.port);
 }

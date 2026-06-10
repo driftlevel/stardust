@@ -128,6 +128,7 @@ pools:
     dns_update:
       enable: false
       server: "127.0.0.1"
+      # port: 53               # optional, default 53 (standard DNS)
       zone: "stardust.lan"
       key_name: "dhcp-update"
       key_file: "dhcp-update.key"
