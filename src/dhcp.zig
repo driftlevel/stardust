@@ -97,8 +97,130 @@ fn matchMacClass(mac: []const u8, pattern: []const u8) bool {
     return mac[pat.len] == ':';
 }
 
-fn toLowerAscii(c: u8) u8 {
-    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+fn toLowerAscii(ch: u8) u8 {
+    return if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+}
+
+/// Returns true if the MAC address has the Locally Administered Address (LAA) bit set,
+/// indicating a private/randomized MAC (IEEE 802, bit 1 of first octet).
+fn isPrivateMac(mac: [6]u8) bool {
+    return mac[0] & 0x02 != 0;
+}
+
+/// Known manufacturer/OS hostname prefixes that indicate a generic (non-personalized) hostname.
+const generic_hostname_prefixes = [_][]const u8{
+    "iPhone", "iPad",  "iPod",   "MacBook", "iMac",
+    "Galaxy", "SM-",   "Pixel",  "Surface", "HUAWEI",
+    "OPPO",   "vivo-", "Xiaomi", "OnePlus", "Redmi",
+    "realme",
+};
+
+/// Known model suffixes that are non-personalizing (stripped before length check).
+const generic_model_suffixes = [_][]const u8{
+    "-Air", "-Pro", "-Mini", "-Max", "-Ultra", "-Plus", "-SE", "-Go",
+};
+
+/// Returns true if the hostname is a generic manufacturer default (e.g. "iPhone",
+/// "MacBook-Air", "SM-G998B") rather than a personalized name (e.g. "John's iPhone").
+///
+/// Detection: case-insensitive prefix match against known patterns, then strip known
+/// model suffixes (-Air, -Pro, etc.) and leading/trailing hyphens. If the remainder
+/// is <= 6 characters, it's a model number — generic. Longer means it's personalized
+/// or a unique machine identifier.
+fn isGenericHostname(hostname: []const u8) bool {
+    if (hostname.len == 0) return false;
+
+    for (generic_hostname_prefixes) |prefix| {
+        if (hostname.len < prefix.len) continue;
+        // Case-insensitive prefix match.
+        var match = true;
+        for (prefix, 0..) |pc, i| {
+            if (toLowerAscii(hostname[i]) != toLowerAscii(pc)) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+
+        // Strip the matched prefix.
+        var remainder = hostname[prefix.len..];
+
+        // Strip known model suffixes (case-insensitive).
+        for (generic_model_suffixes) |suffix| {
+            if (remainder.len >= suffix.len) {
+                var suffix_match = true;
+                const start = remainder.len - suffix.len;
+                for (suffix, 0..) |sc, si| {
+                    if (toLowerAscii(remainder[start + si]) != toLowerAscii(sc)) {
+                        suffix_match = false;
+                        break;
+                    }
+                }
+                if (suffix_match) {
+                    remainder = remainder[0..start];
+                    break; // strip at most one suffix
+                }
+            }
+        }
+
+        // Strip leading/trailing hyphens.
+        while (remainder.len > 0 and remainder[0] == '-') remainder = remainder[1..];
+        while (remainder.len > 0 and remainder[remainder.len - 1] == '-') remainder = remainder[0 .. remainder.len - 1];
+
+        if (remainder.len <= 6) return true;
+    }
+    return false;
+}
+
+/// Parse a colon-separated MAC string ("aa:bb:cc:dd:ee:ff") into bytes.
+/// Returns zeroes for any malformed octet.
+fn parseMacStr(mac_str: []const u8) [6]u8 {
+    var bytes: [6]u8 = .{0} ** 6;
+    var i: usize = 0;
+    var bi: usize = 0;
+    while (bi < 6 and i + 1 < mac_str.len) : ({
+        bi += 1;
+        i += 3;
+    }) {
+        bytes[bi] = std.fmt.parseInt(u8, mac_str[i .. i + 2], 16) catch 0;
+    }
+    return bytes;
+}
+
+/// Compute the effective hostname for a DNS update, applying `private_mac_dns`
+/// and `generic_hostname_dns` pool policies.
+/// `buf` is scratch space used only for the `append_mac` variant (needs ≥ 263 bytes).
+/// Returns null to suppress the DNS update entirely.
+fn dnsHostname(
+    pool: *const config_mod.PoolConfig,
+    mac_bytes: [6]u8,
+    hostname: ?[]const u8,
+    buf: []u8,
+) ?[]const u8 {
+    const hn = hostname orelse return null;
+    const is_private = isPrivateMac(mac_bytes);
+
+    if (is_private) {
+        switch (pool.private_mac_dns) {
+            .block => return null,
+            .append_mac => return std.fmt.bufPrint(buf, "{s}-{x:0>2}{x:0>2}{x:0>2}", .{
+                hn, mac_bytes[3], mac_bytes[4], mac_bytes[5],
+            }) catch hn,
+            .allow => {},
+        }
+    }
+
+    if (isGenericHostname(hn)) {
+        switch (pool.generic_hostname_dns) {
+            .block => return null,
+            .append_mac => return std.fmt.bufPrint(buf, "{s}-{x:0>2}{x:0>2}{x:0>2}", .{
+                hn, mac_bytes[3], mac_bytes[4], mac_bytes[5],
+            }) catch hn,
+            .allow => {},
+        }
+    }
+
+    return hn;
 }
 
 /// Result of merging DHCP option overrides from all layers (pool, mac_classes,
@@ -905,6 +1027,36 @@ pub const DHCPServer = struct {
         return null; // all pools disabled
     }
 
+    /// Find a pool by its "subnet/prefix" string (e.g. "10.0.99.0/24").
+    /// Used for private_mac_redirect lookups.
+    fn findPoolBySubnetPrefix(self: *Self, spec: []const u8) ?*const config_mod.PoolConfig {
+        if (spec.len == 0) return null;
+        // Split on '/' to get subnet and prefix_len.
+        var slash_pos: ?usize = null;
+        for (spec, 0..) |ch, i| {
+            if (ch == '/') {
+                slash_pos = i;
+                break;
+            }
+        }
+        const subnet_str = if (slash_pos) |p| spec[0..p] else spec;
+        const prefix_len: ?u8 = if (slash_pos) |p|
+            std.fmt.parseInt(u8, spec[p + 1 ..], 10) catch null
+        else
+            null;
+
+        for (self.cfg.pools) |*pool| {
+            if (std.mem.eql(u8, pool.subnet, subnet_str)) {
+                if (prefix_len) |pl| {
+                    if (pool.prefix_len == pl) return pool;
+                } else {
+                    return pool; // no prefix specified, match by subnet only
+                }
+            }
+        }
+        return null;
+    }
+
     /// Return the index of `pool` in cfg.pools (pointer arithmetic).
     fn poolIndex(self: *Self, pool: *const config_mod.PoolConfig) usize {
         return (@intFromPtr(pool) - @intFromPtr(self.cfg.pools.ptr)) / @sizeOf(config_mod.PoolConfig);
@@ -1221,7 +1373,9 @@ pub const DHCPServer = struct {
                 if (self.shouldHandleDns(lease.local)) {
                     if (self.poolForIp(lease.ip)) |pool| {
                         if (self.dnsUpdaterForPool(pool)) |du| {
-                            du.notifyLeaseRemoved(lease.ip, lease.hostname);
+                            var dns_hn_buf: [263]u8 = undefined;
+                            const mac_bytes_exp = parseMacStr(mac);
+                            du.notifyLeaseRemoved(lease.ip, dnsHostname(pool, mac_bytes_exp, lease.hostname, &dns_hn_buf));
                         }
                     }
                 }
@@ -1504,9 +1658,34 @@ pub const DHCPServer = struct {
 
     fn createOffer(self: *Self, request: []const u8) !?[]u8 {
         const req_header: *const DHCPHeader = @ptrCast(@alignCast(request.ptr));
-        const pool = self.selectPool(req_header.giaddr, req_header.ciaddr) orelse return null;
+        var pool = self.selectPool(req_header.giaddr, req_header.ciaddr) orelse return null;
 
         const mac_bytes: [6]u8 = req_header.chaddr[0..6].*;
+
+        // Private MAC policy enforcement.
+        if (isPrivateMac(mac_bytes)) {
+            switch (pool.private_mac) {
+                .deny => {
+                    std.log.info("DISCOVER from private MAC {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}: denied by policy", .{
+                        mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5],
+                    });
+                    return null;
+                },
+                .redirect => {
+                    if (self.findPoolBySubnetPrefix(pool.private_mac_redirect)) |rp| {
+                        std.log.info("DISCOVER from private MAC {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}: redirecting to {s}", .{
+                            mac_bytes[0],              mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5],
+                            pool.private_mac_redirect,
+                        });
+                        pool = rp;
+                    } else {
+                        std.log.warn("DISCOVER from private MAC: redirect pool '{s}' not found, denying", .{pool.private_mac_redirect});
+                        return null;
+                    }
+                },
+                .allow => {},
+            }
+        }
         const client_id_raw = getClientId(request);
 
         // giaddr != 0 means the DISCOVER came through a relay agent.
@@ -1847,6 +2026,12 @@ pub const DHCPServer = struct {
             }
         }
 
+        // Private MAC policy: deny check (redirect happened at OFFER time).
+        const mac_bytes_ack = req_header.chaddr[0..6];
+        if (isPrivateMac(mac_bytes_ack.*) and pool.private_mac == .deny) {
+            return null; // silently ignore
+        }
+
         // The client's requested IP comes from option 50, or ciaddr for renewals.
         const client_ip = getRequestedIp(request) orelse req_header.ciaddr;
 
@@ -1953,8 +2138,10 @@ pub const DHCPServer = struct {
             }
         }
 
-        // Notify DNS updater for this pool
-        if (self.dnsUpdaterForPool(pool)) |du| du.notifyLeaseAdded(ip_str, effective_hostname);
+        // Notify DNS updater for this pool, applying hostname policy.
+        var dns_hn_buf: [263]u8 = undefined;
+        const dns_hn = dnsHostname(pool, mac_bytes.*, effective_hostname, &dns_hn_buf);
+        if (self.dnsUpdaterForPool(pool)) |du| du.notifyLeaseAdded(ip_str, dns_hn);
 
         logRelayAgentInfo(request);
 
@@ -2271,7 +2458,10 @@ pub const DHCPServer = struct {
             log_v.debug("DHCPRELEASE {s} from {s}", .{ ip_str, mac_str });
             if (self.shouldHandleDns(old_local)) {
                 if (self.poolForIp(ip_str)) |pool| {
-                    if (self.dnsUpdaterForPool(pool)) |du| du.notifyLeaseRemoved(ip_str, hn_str);
+                    if (self.dnsUpdaterForPool(pool)) |du| {
+                        var dns_hn_buf: [263]u8 = undefined;
+                        du.notifyLeaseRemoved(ip_str, dnsHostname(pool, mac_bytes.*, hn_str, &dns_hn_buf));
+                    }
                 }
             }
         }

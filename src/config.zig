@@ -104,6 +104,12 @@ pub const StaticRoute = struct {
     router: [4]u8,
 };
 
+/// Policy for handling clients with private/randomized MAC addresses (LAA bit set).
+pub const PrivateMacPolicy = enum { allow, deny, redirect };
+
+/// Policy for DNS hostname updates (applies to private MACs and/or generic hostnames).
+pub const DnsHostnamePolicy = enum { allow, block, append_mac };
+
 /// Per-pool configuration. Each pool represents one subnet served by the daemon.
 pub const PoolConfig = struct {
     subnet: []const u8, // dotted-decimal network address, e.g. "192.168.1.0"
@@ -135,6 +141,10 @@ pub const PoolConfig = struct {
     static_routes: []StaticRoute,
     mac_classes: []MacClass = &.{},
     config_version: i64 = 0, // unix timestamp; 0 = never modified via TUI/sync; excluded from pool hash
+    private_mac: PrivateMacPolicy = .allow,
+    private_mac_redirect: []const u8 = "", // pool subnet/prefix for redirect, e.g. "10.0.99.0/24"
+    private_mac_dns: DnsHostnamePolicy = .allow,
+    generic_hostname_dns: DnsHostnamePolicy = .allow,
 
     pub fn deinit(self: *PoolConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.subnet);
@@ -158,6 +168,7 @@ pub const PoolConfig = struct {
         allocator.free(self.tftp_servers);
         allocator.free(self.boot_filename);
         allocator.free(self.http_boot_url);
+        allocator.free(self.private_mac_redirect);
         allocator.free(self.dns_update.server);
         allocator.free(self.dns_update.zone);
         allocator.free(self.dns_update.rev_zone);
@@ -465,6 +476,7 @@ fn parseOnePool(allocator: std.mem.Allocator, pool_map: anytype) !?PoolConfig {
         .dhcp_options = std.StringHashMap([]const u8).init(allocator),
         .reservations = try allocator.alloc(Reservation, 0),
         .static_routes = try allocator.alloc(StaticRoute, 0),
+        .private_mac_redirect = try allocator.dupe(u8, ""),
     };
     errdefer pool.deinit(allocator);
 
@@ -718,6 +730,69 @@ fn parseOnePool(allocator: std.mem.Allocator, pool_map: anytype) !?PoolConfig {
     if (pool_map.get("config_version")) |cv_val| {
         if (cv_val.asScalar()) |cv_str| {
             pool.config_version = std.fmt.parseInt(i64, cv_str, 10) catch 0;
+        }
+    }
+
+    // Private MAC address policy.
+    if (pool_map.get("private_mac")) |v| {
+        if (v.asScalar()) |s| {
+            if (std.mem.eql(u8, s, "deny")) {
+                pool.private_mac = .deny;
+            } else if (std.mem.eql(u8, s, "redirect")) {
+                pool.private_mac = .redirect;
+            } else {
+                pool.private_mac = .allow;
+            }
+        }
+    }
+    if (pool_map.get("private_mac_redirect")) |v| {
+        if (v.asScalar()) |s| {
+            allocator.free(pool.private_mac_redirect);
+            pool.private_mac_redirect = try allocator.dupe(u8, s);
+        }
+    }
+    if (pool_map.get("private_mac_dns")) |v| {
+        if (v.asScalar()) |s| {
+            if (std.mem.eql(u8, s, "block")) {
+                pool.private_mac_dns = .block;
+            } else if (std.mem.eql(u8, s, "append-mac") or std.mem.eql(u8, s, "append_mac")) {
+                pool.private_mac_dns = .append_mac;
+            } else {
+                pool.private_mac_dns = .allow;
+            }
+        }
+    }
+    if (pool_map.get("generic_hostname_dns")) |v| {
+        if (v.asScalar()) |s| {
+            if (std.mem.eql(u8, s, "block")) {
+                pool.generic_hostname_dns = .block;
+            } else if (std.mem.eql(u8, s, "append-mac") or std.mem.eql(u8, s, "append_mac")) {
+                pool.generic_hostname_dns = .append_mac;
+            } else {
+                pool.generic_hostname_dns = .allow;
+            }
+        }
+    }
+
+    // Validate private_mac_redirect format if set.
+    if (pool.private_mac == .redirect) {
+        if (pool.private_mac_redirect.len == 0) {
+            std.log.warn("config: pool {s}/{d}: private_mac is 'redirect' but private_mac_redirect is not set", .{ pool.subnet, pool.prefix_len });
+        } else {
+            const slash_pos = std.mem.indexOfScalar(u8, pool.private_mac_redirect, '/');
+            if (slash_pos) |p| {
+                const subnet_part = pool.private_mac_redirect[0..p];
+                const prefix_part = pool.private_mac_redirect[p + 1 ..];
+                _ = parseIpv4(subnet_part) catch {
+                    std.log.warn("config: pool {s}/{d}: private_mac_redirect '{s}': subnet '{s}' is not a valid IPv4 address", .{ pool.subnet, pool.prefix_len, pool.private_mac_redirect, subnet_part });
+                };
+                const pl = std.fmt.parseInt(u8, prefix_part, 10) catch 255;
+                if (pl > 32) {
+                    std.log.warn("config: pool {s}/{d}: private_mac_redirect '{s}': prefix '{s}' must be 0-32", .{ pool.subnet, pool.prefix_len, pool.private_mac_redirect, prefix_part });
+                }
+            } else {
+                std.log.warn("config: pool {s}/{d}: private_mac_redirect '{s}' missing /prefix (expected 'subnet/prefix', e.g. '10.0.99.0/24')", .{ pool.subnet, pool.prefix_len, pool.private_mac_redirect });
+            }
         }
     }
 
@@ -1556,6 +1631,10 @@ fn hashPoolIntoSha256(h: *Sha256, pool: *const PoolConfig) void {
         h.update(&[1]u8{r.prefix_len});
         h.update(&r.router);
     }
+
+    // -- Private MAC policy (affects addressing: deny/redirect change which clients get IPs) --
+    h.update(&[1]u8{@intFromEnum(pool.private_mac)});
+    h.update(pool.private_mac_redirect);
 }
 
 /// Log warnings when pool_start/pool_end are misconfigured. Does not fail load().
@@ -2188,6 +2267,7 @@ fn makeHashTestConfig(alloc: std.mem.Allocator) Config {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
     return Config{
         .allocator = alloc,
@@ -2364,6 +2444,7 @@ test "computePoolHash: different pool count produces different hash" {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
     c2.pools = extra;
 
@@ -2647,6 +2728,7 @@ fn makeValidTestPool(alloc: std.mem.Allocator) PoolConfig {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
 }
 

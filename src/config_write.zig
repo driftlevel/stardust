@@ -239,6 +239,30 @@ pub fn renderPool(w: anytype, pool: *const config_mod.PoolConfig) !void {
         try w.print("    config_version: {d}\n", .{pool.config_version});
     }
 
+    // Private MAC policy (only write non-default values)
+    if (pool.private_mac != .allow) {
+        try w.print("    private_mac: {s}\n", .{@tagName(pool.private_mac)});
+    }
+    if (pool.private_mac_redirect.len > 0) {
+        try w.print("    private_mac_redirect: {s}\n", .{pool.private_mac_redirect});
+    }
+    if (pool.private_mac_dns != .allow) {
+        const dns_str: []const u8 = switch (pool.private_mac_dns) {
+            .block => "block",
+            .append_mac => "append-mac",
+            .allow => unreachable,
+        };
+        try w.print("    private_mac_dns: {s}\n", .{dns_str});
+    }
+    if (pool.generic_hostname_dns != .allow) {
+        const dns_str: []const u8 = switch (pool.generic_hostname_dns) {
+            .block => "block",
+            .append_mac => "append-mac",
+            .allow => unreachable,
+        };
+        try w.print("    generic_hostname_dns: {s}\n", .{dns_str});
+    }
+
     // mac_classes (per-pool)
     if (pool.mac_classes.len > 0) {
         try w.writeAll("    mac_classes:\n");
@@ -960,6 +984,7 @@ test "addPool appends to pools slice" {
         .dhcp_options = std.StringHashMap([]const u8).init(allocator),
         .reservations = try allocator.alloc(config_mod.Reservation, 0),
         .static_routes = try allocator.alloc(config_mod.StaticRoute, 0),
+        .private_mac_redirect = try allocator.dupe(u8, ""),
     };
 
     try addPool(allocator, &cfg, new_pool);

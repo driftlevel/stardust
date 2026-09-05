@@ -33,7 +33,7 @@
       # Development shell: provides libssh + pkg-config so that
       # `zig build` works without -Dlibssh_dir on a developer workstation.
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [ pkgs.libssh pkgs.pkg-config ];
+        packages = [ pkgs.zig_0_15 pkgs.libssh pkgs.pkg-config ];
       };
 
       # Cross-compiled static bundles consumed by the CI release and container

@@ -2013,6 +2013,7 @@ fn makeTestConfig(alloc: std.mem.Allocator) config_mod.Config {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(config_mod.Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(config_mod.StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
     return config_mod.Config{
         .allocator = alloc,
@@ -2743,6 +2744,7 @@ fn makeTestConfig2Pool(alloc: std.mem.Allocator) config_mod.Config {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(config_mod.Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(config_mod.StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
     pools[1] = config_mod.PoolConfig{
         .subnet = alloc.dupe(u8, "10.0.0.0") catch unreachable,
@@ -2776,6 +2778,7 @@ fn makeTestConfig2Pool(alloc: std.mem.Allocator) config_mod.Config {
         .dhcp_options = std.StringHashMap([]const u8).init(alloc),
         .reservations = alloc.alloc(config_mod.Reservation, 0) catch unreachable,
         .static_routes = alloc.alloc(config_mod.StaticRoute, 0) catch unreachable,
+        .private_mac_redirect = alloc.dupe(u8, "") catch unreachable,
     };
     return config_mod.Config{
         .allocator = alloc,
