@@ -364,4 +364,6 @@ comptime {
     _ = @import("./src/sync.zig");
     _ = @import("./src/metrics.zig");
     _ = @import("./src/admin_ssh.zig");
+    _ = @import("./src/probe.zig");
+    _ = @import("./src/pktinfo.zig");
 }

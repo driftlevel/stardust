@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const IFNAMSIZ: usize = 16;
+const SIOCGIFNAME: u32 = 0x8910;
 const SIOCGIFADDR: u32 = 0x8915;
 const SIOCGIFHWADDR: u32 = 0x8927;
 const SIOCGIFINDEX: u32 = 0x8933;
@@ -79,6 +80,62 @@ pub fn findIfaceForIp(server_ip: [4]u8) !IfaceInfo {
     }
 
     return error.InterfaceNotFound;
+}
+
+/// Details of a specific interface, looked up by index.
+pub const IfaceDetails = struct {
+    index: u32,
+    name: [IFNAMSIZ]u8,
+    name_len: usize,
+    mac: [6]u8,
+    /// Primary IPv4 address, or null if the interface has none.
+    ipv4: ?[4]u8,
+
+    pub fn nameSlice(self: *const IfaceDetails) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    pub fn ifaceInfo(self: *const IfaceDetails) IfaceInfo {
+        return .{ .index = self.index, .mac = self.mac };
+    }
+};
+
+/// Look up an interface's name, primary IPv4 address and MAC by ifindex.
+/// `sock` may be any AF_INET socket (used only as an ioctl handle).
+pub fn ifaceByIndex(sock: std.posix.fd_t, index: u32) !IfaceDetails {
+    var req = std.mem.zeroes(IFReq);
+    std.mem.writeInt(i32, req.data[0..4], @bitCast(index), builtin.cpu.arch.endian());
+    if (@as(isize, @bitCast(std.os.linux.ioctl(sock, SIOCGIFNAME, @intFromPtr(&req)))) < 0)
+        return error.InterfaceNotFound;
+
+    var out = IfaceDetails{
+        .index = index,
+        .name = req.name,
+        .name_len = std.mem.indexOfScalar(u8, &req.name, 0) orelse IFNAMSIZ,
+        .mac = .{ 0, 0, 0, 0, 0, 0 },
+        .ipv4 = null,
+    };
+
+    @memset(&req.data, 0);
+    if (@as(isize, @bitCast(std.os.linux.ioctl(sock, SIOCGIFADDR, @intFromPtr(&req)))) >= 0) {
+        out.ipv4 = req.data[4..8].*;
+    }
+
+    @memset(&req.data, 0);
+    if (@as(isize, @bitCast(std.os.linux.ioctl(sock, SIOCGIFHWADDR, @intFromPtr(&req)))) >= 0) {
+        out.mac = req.data[2..8].*;
+    }
+
+    return out;
+}
+
+test "ifaceByIndex: loopback" {
+    const sock = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    defer std.posix.close(sock);
+    // Loopback is ifindex 1 on Linux.
+    const info = ifaceByIndex(sock, 1) catch return error.SkipZigTest;
+    try std.testing.expectEqualStrings("lo", info.nameSlice());
+    try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), info.ipv4);
 }
 
 /// Send an ARP request for target_ip and return true if any host replies.

@@ -3,6 +3,7 @@ const config_mod = @import("./config.zig");
 const state_mod = @import("./state.zig");
 const dns_mod = @import("./dns.zig");
 const probe_mod = @import("./probe.zig");
+const pktinfo = @import("./pktinfo.zig");
 const sync_mod = @import("./sync.zig");
 const util = @import("./util.zig");
 
@@ -54,12 +55,18 @@ fn handleSignal(sig: c_int) callconv(.c) void {
 /// UDP connect trick: connecting a datagram socket to an external address causes
 /// the kernel to select the outbound interface; getsockname returns that local IP.
 fn probeServerIp() ?[4]u8 {
+    return routeSourceIp(.{ 8, 8, 8, 8 });
+}
+
+/// Return the local source address the kernel would use to reach `dst_ip`
+/// (UDP connect + getsockname; no packet is sent).
+fn routeSourceIp(dst_ip: [4]u8) ?[4]u8 {
     const sock = std.posix.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0) catch return null;
     defer std.posix.close(sock);
     const dst = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, 53),
-        .addr = @bitCast([4]u8{ 8, 8, 8, 8 }),
+        .addr = @bitCast(dst_ip),
     };
     std.posix.connect(sock, @ptrCast(&dst), @sizeOf(std.posix.sockaddr.in)) catch return null;
     var local: std.posix.sockaddr.in = undefined;
@@ -760,7 +767,14 @@ pub const DHCPServer = struct {
     global_decline_count: u32,
     global_decline_window_start: i64,
     /// Interface info for ARP probing. Null when not detected (probe falls back to ICMP).
+    /// Updated per request from the ingress interface when IP_PKTINFO is available.
     if_info: ?probe_mod.IfaceInfo,
+    /// Ingress context of the request currently being processed (set by run() per
+    /// datagram). Null when IP_PKTINFO is unavailable or in unit tests, in which case
+    /// the global server_ip is used for everything (legacy single-interface behaviour).
+    req_ctx: ?RequestContext = null,
+    /// Rate limiter for "ignoring request on interface X" warnings.
+    last_iface_warn: i64 = 0,
     /// Lease synchronisation manager. Null when sync is disabled.
     sync_mgr: ?*sync_mod.SyncManager,
     /// DHCP message counters. Populated only when cfg.metrics.collect is true.
@@ -769,6 +783,65 @@ pub const DHCPServer = struct {
     resolve_cache: [RESOLVE_CACHE_SIZE]ResolveCacheEntry,
 
     const Self = @This();
+
+    /// Where the current request came from, as reported by IP_PKTINFO.
+    pub const RequestContext = struct {
+        /// Outgoing interface for the reply (0 = let routing decide; used for relayed requests).
+        ifindex: u32,
+        /// Our address on the client's network: used as server identifier (option 54),
+        /// siaddr, reply source address, and for direct-client pool selection.
+        local_ip: [4]u8,
+        /// True when the client is on a directly attached network (giaddr == 0).
+        direct: bool,
+    };
+
+    /// Server address to present to the client of the current request.
+    fn replyIp(self: *const Self) [4]u8 {
+        if (self.req_ctx) |c| return c.local_ip;
+        return self.server_ip;
+    }
+
+    /// Build the request context from IP_PKTINFO data. Returns null if the request
+    /// should be dropped (direct client on an interface with no usable IPv4 address).
+    /// Also points if_info (ARP probe interface) at the ingress interface.
+    fn ingressContext(self: *Self, sock_fd: std.posix.fd_t, packet: []const u8, rx: pktinfo.RecvInfo) ?RequestContext {
+        const pi = rx.pktinfo orelse return null;
+
+        const giaddr_off = @offsetOf(DHCPHeader, "giaddr");
+        const relayed = packet.len >= dhcp_min_packet_size and
+            !std.mem.eql(u8, packet[giaddr_off..][0..4], &[4]u8{ 0, 0, 0, 0 });
+
+        if (relayed) {
+            // Relayed requests arrive unicast to one of our addresses; spec_dst is that
+            // address. Replies go unicast to giaddr, so let routing choose the interface.
+            return .{ .ifindex = 0, .local_ip = pi.spec_dst, .direct = false };
+        }
+
+        // Direct client: our identity on this network is the ingress interface's own
+        // address. (spec_dst is not used here: for broadcasts on an interface with no
+        // IPv4 address the kernel substitutes an address from another interface.)
+        const iface = probe_mod.ifaceByIndex(sock_fd, pi.ifindex) catch |err| {
+            self.warnIface("ifindex {d}: lookup failed ({s})", .{ pi.ifindex, @errorName(err) });
+            return null;
+        };
+        const ip = iface.ipv4 orelse {
+            self.warnIface("ignoring DHCP request on {s}: interface has no IPv4 address", .{iface.nameSlice()});
+            return null;
+        };
+        self.if_info = iface.ifaceInfo();
+        return .{ .ifindex = pi.ifindex, .local_ip = ip, .direct = true };
+    }
+
+    /// Rate-limited (once per minute) warning for interface-related request drops.
+    fn warnIface(self: *Self, comptime fmt: []const u8, args: anytype) void {
+        const now = std.time.timestamp();
+        if (now - self.last_iface_warn < 60) {
+            std.log.debug(fmt, args);
+            return;
+        }
+        self.last_iface_warn = now;
+        std.log.warn(fmt, args);
+    }
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -860,7 +933,12 @@ pub const DHCPServer = struct {
         hdr.hlen = 6;
         hdr.xid = std.crypto.random.int(u32);
         hdr.magic = dhcp_magic_cookie;
-        @memcpy(&hdr.siaddr, &self.server_ip);
+        // Called from the admin thread, so req_ctx is not ours to read. Use the local
+        // address the kernel would source from to reach the client — on a multi-homed
+        // host that is our address on the client's network, matching the server
+        // identifier the client received in its ACK.
+        const sid_ip = routeSourceIp(client_ip) orelse self.server_ip;
+        @memcpy(&hdr.siaddr, &sid_ip);
 
         // Set client MAC in chaddr if we have the lease.
         if (lease) |l| {
@@ -881,7 +959,7 @@ pub const DHCPServer = struct {
         // Option 54: Server Identifier
         pkt[i] = 54;
         pkt[i + 1] = 4;
-        @memcpy(pkt[i + 2 .. i + 6], &self.server_ip);
+        @memcpy(pkt[i + 2 .. i + 6], &sid_ip);
         i += 6;
 
         // Option 90: Authentication (RFC 6704 §4 / RFC 3118)
@@ -1012,11 +1090,24 @@ pub const DHCPServer = struct {
             }
         }
 
-        const sv_int = std.mem.readInt(u32, &self.server_ip, .big);
+        const local_ip = self.replyIp();
+        const sv_int = std.mem.readInt(u32, &local_ip, .big);
         for (self.cfg.pools) |*pool| {
             const s = config_mod.parseIpv4(pool.subnet) catch continue;
             if ((sv_int & pool.subnet_mask) == (std.mem.readInt(u32, &s, .big) & pool.subnet_mask)) {
                 if (!self.isPoolDisabled(pool)) return pool;
+            }
+        }
+
+        // A direct client on an interface whose address matches no pool is on a
+        // network we don't serve (e.g. the uplink). Never fall back to another
+        // pool for it — that would make us a rogue DHCP server on that network.
+        if (self.req_ctx) |c| {
+            if (c.direct) {
+                self.warnIface("ignoring DHCP request received on {d}.{d}.{d}.{d}: no pool subnet contains this interface address", .{
+                    c.local_ip[0], c.local_ip[1], c.local_ip[2], c.local_ip[3],
+                });
+                return null;
             }
         }
 
@@ -1234,7 +1325,21 @@ pub const DHCPServer = struct {
             @sizeOf(std.posix.sockaddr.in),
         );
 
+        // IP_PKTINFO: learn the ingress interface of each request and pin replies
+        // to it. Without this, on a multi-homed host broadcast replies leave via the
+        // default-route interface and clients on other networks never see them.
+        const have_pktinfo = blk: {
+            pktinfo.enable(sock_fd) catch |err| {
+                std.log.warn("IP_PKTINFO unavailable ({s}); replies will follow the routing table, multi-interface hosts may not work", .{@errorName(err)});
+                break :blk false;
+            };
+            break :blk true;
+        };
+
         self.server_ip = listen_ip;
+        if (!std.mem.eql(u8, &listen_ip, &[4]u8{ 0, 0, 0, 0 })) {
+            std.log.warn("listen_address {s} is not 0.0.0.0: Linux does not deliver broadcast DHCPDISCOVERs to a socket bound to a unicast address, so only relayed and unicast requests will be received", .{self.cfg.listen_address});
+        }
         if (std.mem.eql(u8, &listen_ip, &[4]u8{ 0, 0, 0, 0 })) {
             if (probeServerIp()) |detected| {
                 self.server_ip = detected;
@@ -1268,9 +1373,9 @@ pub const DHCPServer = struct {
             dhcp_server_port,
         });
 
-        var buf: [1500]u8 = undefined;
-        var src_addr: std.posix.sockaddr.in = undefined;
-        var src_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        // DHCPHeader contains u32/u16 fields (align 4); packet handlers cast buf.ptr to
+        // *const DHCPHeader, so the buffer must be aligned or ReleaseSafe builds panic.
+        var buf: [1500]u8 align(@alignOf(DHCPHeader)) = undefined;
 
         while (self.running.load(.seq_cst)) {
             if (g_reload.load(.seq_cst)) {
@@ -1309,21 +1414,21 @@ pub const DHCPServer = struct {
             // Handle DHCP socket if readable
             if (poll_fds[0].revents & std.posix.POLL.IN == 0) continue;
 
-            const n = std.posix.recvfrom(
-                sock_fd,
-                &buf,
-                0,
-                @ptrCast(&src_addr),
-                &src_len,
-            ) catch |err| {
+            const rx = pktinfo.recv(sock_fd, &buf) catch |err| {
                 switch (err) {
                     error.WouldBlock => {},
-                    else => std.log.err("recvfrom error: {s}", .{@errorName(err)}),
+                    else => std.log.err("recvmsg error: {s}", .{@errorName(err)}),
                 }
                 continue;
             };
 
-            const packet = buf[0..n];
+            const packet = buf[0..rx.len];
+
+            self.req_ctx = null;
+            if (have_pktinfo) {
+                self.req_ctx = self.ingressContext(sock_fd, packet, rx) orelse continue;
+            }
+            defer self.req_ctx = null;
 
             const response = self.processPacket(packet) catch |err| {
                 std.log.err("Error processing packet: {s}", .{@errorName(err)});
@@ -1334,15 +1439,21 @@ pub const DHCPServer = struct {
                 defer self.allocator.free(resp);
 
                 const dst_addr = resolveDestination(packet);
-                _ = std.posix.sendto(
-                    sock_fd,
-                    resp,
-                    0,
-                    @ptrCast(&dst_addr),
-                    @sizeOf(std.posix.sockaddr.in),
-                ) catch |err| {
-                    std.log.err("sendto error: {s}", .{@errorName(err)});
-                };
+                if (self.req_ctx) |ctx| {
+                    pktinfo.send(sock_fd, resp, dst_addr, ctx.ifindex, ctx.local_ip) catch |err| {
+                        std.log.err("sendmsg error: {s}", .{@errorName(err)});
+                    };
+                } else {
+                    _ = std.posix.sendto(
+                        sock_fd,
+                        resp,
+                        0,
+                        @ptrCast(&dst_addr),
+                        @sizeOf(std.posix.sockaddr.in),
+                    ) catch |err| {
+                        std.log.err("sendto error: {s}", .{@errorName(err)});
+                    };
+                }
             }
         }
 
@@ -1387,8 +1498,8 @@ pub const DHCPServer = struct {
     fn processPacket(self: *Self, packet: []const u8) !?[]u8 {
         if (packet.len < dhcp_min_packet_size) return null;
 
-        // Safety: packet is at least dhcp_min_packet_size bytes, and DHCPHeader
-        // is an extern struct so alignment is 1.
+        // Safety: packet is at least dhcp_min_packet_size bytes, and callers pass a
+        // buffer aligned to @alignOf(DHCPHeader) (see run()).
         const header: *const DHCPHeader = @ptrCast(@alignCast(packet.ptr));
 
         if (!std.mem.eql(u8, &header.magic, &dhcp_magic_cookie)) return null;
@@ -1738,7 +1849,7 @@ pub const DHCPServer = struct {
         );
         defer overrides.dhcp_options.deinit();
 
-        const server_ip = self.server_ip;
+        const server_ip = self.replyIp();
         const subnet_mask = std.mem.toBytes(std.mem.nativeToBig(u32, pool.subnet_mask));
         const eff_router = overrides.router orelse pool.router;
         const router_ip = try config_mod.parseIpv4(eff_router);
@@ -2005,7 +2116,8 @@ pub const DHCPServer = struct {
 
         // Option 54: ignore requests directed at a different server.
         if (getServerIdentifier(request)) |sid| {
-            if (!std.mem.eql(u8, &sid, &self.server_ip)) return null;
+            const ours = self.replyIp();
+            if (!std.mem.eql(u8, &sid, &ours)) return null;
         } else {
             // No server identifier — rebinding or renewal broadcast. If the client's existing
             // lease was originated by a peer (local=false) and that peer is still authenticated,
@@ -2053,7 +2165,7 @@ pub const DHCPServer = struct {
         // Send DHCPNAK if the requested IP is not valid for this pool's subnet.
         if (!self.isIpValid(pool, client_ip, mac_str, client_id_hex)) return self.createNak(request);
 
-        const server_ip = self.server_ip;
+        const server_ip = self.replyIp();
         const subnet_mask = std.mem.toBytes(std.mem.nativeToBig(u32, pool.subnet_mask));
         const lease_time = std.mem.toBytes(std.mem.nativeToBig(u32, pool.lease_time));
         const renewal_time = std.mem.toBytes(std.mem.nativeToBig(u32, pool.lease_time / 2));
@@ -2649,6 +2761,8 @@ pub const DHCPServer = struct {
         const router_bytes = config_mod.parseIpv4(pool.router) catch return false;
         if (ip_int == std.mem.readInt(u32, &router_bytes, .big)) return false;
         if (std.mem.eql(u8, &ip, &self.server_ip)) return false;
+        const local_ip = self.replyIp();
+        if (std.mem.eql(u8, &ip, &local_ip)) return false;
 
         if (pool.pool_start.len > 0) {
             const b = config_mod.parseIpv4(pool.pool_start) catch return false;
@@ -2691,7 +2805,7 @@ pub const DHCPServer = struct {
     fn handleInform(self: *Self, request: []const u8) !?[]u8 {
         const req_header: *const DHCPHeader = @ptrCast(@alignCast(request.ptr));
         const pool = self.selectPool(req_header.giaddr, req_header.ciaddr) orelse return null;
-        const server_ip = self.server_ip;
+        const server_ip = self.replyIp();
 
         logRelayAgentInfo(request);
 
@@ -2928,7 +3042,7 @@ pub const DHCPServer = struct {
     /// Build a DHCPNAK in response to a DHCPREQUEST with an invalid IP.
     fn createNak(self: *Self, request: []const u8) !?[]u8 {
         const req_header: *const DHCPHeader = @ptrCast(@alignCast(request.ptr));
-        const server_ip = self.server_ip;
+        const server_ip = self.replyIp();
 
         var opts_buf: [280]u8 = undefined; // 10 base + up to 257 for Option 82 + 1 End
         var opts_len: usize = 0;
@@ -3114,7 +3228,8 @@ pub const DHCPServer = struct {
         // Option 54: Server Identifier
         resp[opts_len] = @intFromEnum(OptionCode.ServerIdentifier);
         resp[opts_len + 1] = 4;
-        @memcpy(resp[opts_len + 2 .. opts_len + 6], &self.server_ip);
+        const sid_ip = self.replyIp();
+        @memcpy(resp[opts_len + 2 .. opts_len + 6], &sid_ip);
         opts_len += 6;
 
         if (msg_type == .DHCPLEASEACTIVE) {
@@ -3847,6 +3962,72 @@ test "createOffer uses server_ip not listen_address" {
     const sid = DHCPServer.getServerIdentifier(resp.?);
     try std.testing.expect(sid != null);
     try std.testing.expectEqualSlices(u8, &[4]u8{ 192, 168, 1, 5 }, &sid.?);
+}
+
+// Multi-homed host (e.g. Proxmox: Wi-Fi uplink 172.16.0.5 as default route, vmbr1
+// at 10.0.0.254). server_ip is the uplink address; the request arrives on vmbr1.
+test "multi-homed: direct DISCOVER uses ingress interface address and pool" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try DHCPServer.create(alloc, &cfg, "config.yaml", store, &test_log_level, null);
+    defer server.deinit();
+
+    server.server_ip = .{ 172, 16, 0, 5 };
+    server.req_ctx = .{ .ifindex = 7, .local_ip = .{ 10, 0, 0, 254 }, .direct = true };
+
+    var buf align(4) = [_]u8{0} ** 512;
+    const len = makeDiscover(&buf, .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, null);
+    const resp = (try server.processPacket(buf[0..len])) orelse return error.TestUnexpectedResult;
+    defer alloc.free(resp);
+
+    const rh: *const DHCPHeader = @ptrCast(@alignCast(resp.ptr));
+    try std.testing.expectEqual(@as(u8, 10), rh.yiaddr[0]);
+    try std.testing.expectEqual(@as(u8, 0), rh.yiaddr[1]);
+    try std.testing.expectEqualSlices(u8, &[4]u8{ 10, 0, 0, 254 }, &DHCPServer.getServerIdentifier(resp).?);
+}
+
+test "multi-homed: direct DISCOVER on unserved interface is ignored (no first-pool fallback)" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try DHCPServer.create(alloc, &cfg, "config.yaml", store, &test_log_level, null);
+    defer server.deinit();
+
+    server.server_ip = .{ 172, 16, 0, 5 };
+    server.req_ctx = .{ .ifindex = 3, .local_ip = .{ 172, 16, 0, 5 }, .direct = true };
+
+    var buf align(4) = [_]u8{0} ** 512;
+    const len = makeDiscover(&buf, .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, null);
+    try std.testing.expect((try server.processPacket(buf[0..len])) == null);
+}
+
+test "multi-homed: REQUEST accepted with per-interface server identifier" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try DHCPServer.create(alloc, &cfg, "config.yaml", store, &test_log_level, null);
+    defer server.deinit();
+
+    server.server_ip = .{ 172, 16, 0, 5 };
+    server.req_ctx = .{ .ifindex = 7, .local_ip = .{ 10, 0, 0, 254 }, .direct = true };
+
+    var buf align(4) = [_]u8{0} ** 512;
+    const mac = [6]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    var len = makeRequest(&buf, mac, .{ 10, 0, 0, 50 }, .{ 10, 0, 0, 254 }, null);
+    const resp = (try server.processPacket(buf[0..len])) orelse return error.TestUnexpectedResult;
+    defer alloc.free(resp);
+    try std.testing.expectEqual(MessageType.DHCPACK, DHCPServer.getMessageType(resp).?);
+
+    // A REQUEST naming the uplink address is for "another server" on this network.
+    len = makeRequest(&buf, mac, .{ 10, 0, 0, 50 }, .{ 172, 16, 0, 5 }, null);
+    try std.testing.expect((try server.processPacket(buf[0..len])) == null);
 }
 
 test "createAck checks server_ip for option 54" {

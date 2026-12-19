@@ -8,6 +8,8 @@ Stardust is a DHCP server (RFC 2131/2132) written in Zig. It handles IP lease ma
 
 ## Commands
 
+Run these inside the Nix dev shell (`nix develop`, or prefix with `nix develop -c`) — it provides libssh + pkg-config; plain `zig build` fails to find libssh otherwise.
+
 ```bash
 zig build                                    # Release build
 zig build -Doptimize=Debug                  # Debug build

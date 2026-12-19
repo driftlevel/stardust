@@ -41,11 +41,24 @@
   /run/stardust/ rw,
   /run/stardust/** rw,
 
+  # Capabilities — an enforcing profile denies any capability not listed here,
+  # even when systemd grants it via AmbientCapabilities.
+  #   net_bind_service: bind UDP 67
+  #   net_raw:          AF_PACKET ARP probe, raw ICMP probe
+  capability net_bind_service,
+  capability net_raw,
+
   # Network: DHCP (UDP 67), sync (UDP 647), SSH admin (TCP 2267), metrics (TCP 9167)
   network inet dgram,
   network inet stream,
   network inet6 dgram,
   network inet6 stream,
+  # Conflict probing: ARP over AF_PACKET (local), ICMP echo over raw socket (relayed)
+  network packet raw,
+  network inet raw,
+
+  # Interface discovery for ARP probing (iterates /sys/class/net)
+  /sys/class/net/ r,
 
   # DNS resolution for server name lookups (getaddrinfo)
   /etc/resolv.conf r,

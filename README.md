@@ -351,12 +351,14 @@ Structured log lines on stderr, journald-compatible when `JOURNAL_STREAM` is set
 See the annotated [`config.yaml`](config.yaml) for all options. Notable top-level fields:
 
 | Field | Default | Description |
-|-------|---------|-------------|
+| `listen_address` | `"0.0.0.0"` | Address to bind UDP port 67. Leave at `0.0.0.0` to serve directly attached clients — Linux does not deliver broadcast DISCOVERs to a socket bound to a unicast address |
 | `listen_address` | `"0.0.0.0"` | Address to bind UDP port 67 |
 | `state_dir` | -- | Directory for `leases.json` (required) |
 | `log_level` | `"info"` | `err` / `warn` / `info` / `verbose` / `debug` |
 | `pool_allocation_random` | `false` | Random vs sequential IP allocation |
 | `config_writable` | `false` | Allow config writes (TUI saves, sync pushes) |
+
+**Multi-interface hosts** (e.g. a Proxmox node with an uplink plus `vmbr0`/`vmbr1` bridges): with `listen_address: "0.0.0.0"`, Stardust identifies the interface each request arrived on and answers from that interface's address, out of that interface, using the pool whose subnet contains that address. Each served interface needs an IPv4 address inside its pool's subnet. Requests from directly attached clients on interfaces that match no pool (such as the uplink) are ignored, so the server never hands out addresses on networks it does not own.
 
 Each entry in `pools:` is one subnet. Required pool fields: 
 - `subnet` (CIDR)

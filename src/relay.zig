@@ -269,7 +269,7 @@ pub const RelayAgent = struct {
         };
         const poll_fds = poll_fds_buf[0 .. n_downstream + 1];
 
-        var buf: [1500]u8 = undefined;
+        var buf: [1500]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
         var src_addr: std.posix.sockaddr.in = undefined;
         var src_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
 
@@ -348,7 +348,7 @@ pub const RelayAgent = struct {
         }
 
         // Option 82 handling.
-        var out_buf: [1500]u8 = undefined;
+        var out_buf: [1500]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
         const send_pkt = self.applyOption82(packet, iface, &out_buf) orelse packet;
 
         // Forward to all upstream servers.
@@ -401,7 +401,7 @@ pub const RelayAgent = struct {
         const iface = target_iface.?;
 
         // Strip Option 82 if we added it.
-        var out_buf: [1500]u8 = undefined;
+        var out_buf: [1500]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
         const send_pkt = self.stripOption82(packet, &out_buf) orelse packet;
 
         // Determine client destination.
@@ -848,7 +848,7 @@ fn closeSock(fd: std.posix.fd_t) void {
 
 test "stripOption82Raw removes option 82" {
     // Build a minimal packet: header + option 53 (message type) + option 82 + option 255 (end)
-    var pkt: [dhcp.dhcp_min_packet_size + 20]u8 = undefined;
+    var pkt: [dhcp.dhcp_min_packet_size + 20]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
     @memset(&pkt, 0);
     // Set magic cookie.
     pkt[236 - 4] = 99;
@@ -878,7 +878,7 @@ test "stripOption82Raw removes option 82" {
     pkt[pos] = 255;
     pos += 1;
 
-    var out: [1500]u8 = undefined;
+    var out: [1500]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
     const result = stripOption82Raw(pkt[0..pos], &out);
     try std.testing.expect(result != null);
     const stripped = result.?;
@@ -890,7 +890,7 @@ test "stripOption82Raw removes option 82" {
 }
 
 test "stripOption82Raw returns null when no option 82" {
-    var pkt: [dhcp.dhcp_min_packet_size + 5]u8 = undefined;
+    var pkt: [dhcp.dhcp_min_packet_size + 5]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
     @memset(&pkt, 0);
     pkt[236 - 4] = 99;
     pkt[236 - 3] = 130;
@@ -904,7 +904,7 @@ test "stripOption82Raw returns null when no option 82" {
     pkt[pos] = 255;
     pos += 1;
 
-    var out: [1500]u8 = undefined;
+    var out: [1500]u8 align(@alignOf(dhcp.DHCPHeader)) = undefined;
     try std.testing.expect(stripOption82Raw(pkt[0..pos], &out) == null);
 }
 
