@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.4-alpha2 (2026-12-19)
+
+### Multi-Interface Hosts (Proxmox, routers, multi-NIC servers)
+
+Stardust now works correctly on hosts with more than one network — for example a Proxmox node with a Wi-Fi or WAN uplink as the default route plus `vmbr0`/`vmbr1` bridges. Previously, broadcast replies left via the default-route interface, so clients on the other networks never received an OFFER and kept re-sending DISCOVER.
+
+- **Per-interface replies**: the ingress interface of each request is identified via `IP_PKTINFO`; replies are sent back out that interface, sourced from its address
+- **Correct server identity per network**: server identifier (option 54), `siaddr`, pool selection and ARP conflict probing use the ingress interface's own IPv4 address
+- **No rogue DHCP on unserved networks**: requests from directly attached clients on an interface whose address matches no pool (e.g. the uplink) are ignored with a rate-limited warning, instead of being served from the first pool
+- **FORCERENEW** uses our address on the client's network
+- **Startup warning** when `listen_address` is not `0.0.0.0` — Linux does not deliver broadcast DISCOVERs to a socket bound to a unicast address
+
+### Private MAC & Hostname Policies
+
+New per-pool controls for clients using randomized (locally administered) MACs and generic device hostnames:
+
+- **`private_mac`**: `allow` (default) | `deny` | `redirect` — refuse private-MAC clients, or steer them to the pool named by `private_mac_redirect` (e.g. `"10.0.99.0/24"`)
+- **`private_mac_dns`**: `allow` | `block` | `append-mac` — suppress DNS records for private-MAC clients, or de-duplicate them by appending the MAC
+- **`generic_hostname_dns`**: `allow` | `block` | `append-mac` — same control for manufacturer-default hostnames (`iPhone`, `MacBook-Air`, `SM-G998B`, …)
+
+### DNS Updates
+
+- **Configurable DNS UPDATE port**: new per-pool `dns_update.port` (default 53); editable in the TUI pool form and included in the sync pool hash
+
+### Build & Release
+
+- **Version string**: binaries embed `git describe` output plus a UTC build timestamp (`off-tree` outside a git checkout), shown in a new read-only About section on the TUI Settings tab
+- **Build provenance**: release assets carry SLSA build attestations and a sorted `SHA256SUMS.txt`
+- **Toolchain pin**: Zig 0.15.2 pinned via `mise.toml`
+
+### Packaging
+
+- **AppArmor profile**: grants `net_bind_service` and `net_raw` capabilities, raw packet/ICMP sockets and `/sys/class/net` reads. Previously the enforced profile (loaded at boot on Debian/Ubuntu/Proxmox) blocked binding port 67
+
+### Bug Fixes
+
+- Packet buffers are now aligned for `DHCPHeader` in both server and relay. The header cast relied on incidental stack alignment and could panic in `ReleaseSafe` builds
+
+---
+
 ## v0.4-alpha1 (2026-04-13)
 
 ### DHCP Relay Agent (stardust-relay)
