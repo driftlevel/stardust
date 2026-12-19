@@ -1,0 +1,26 @@
+# Scratch image for the Stardust DHCP relay agent, built from the static musl
+# binaries CI cross-compiles (stardust-relay-amd64 / -arm64 / -riscv64).
+#
+# Usage:
+#   docker run -d --network host \
+#     --cap-add NET_BIND_SERVICE --cap-add NET_RAW \
+#     -v /etc/stardust/relay.yaml:/etc/stardust/relay.yaml:ro \
+#     ghcr.io/driftlevel/stardust-relay
+#
+# --network host is required: the relay binds UDP 67 on each downstream
+# interface (SO_BINDTODEVICE) and must see the host's real interfaces.
+# Reload after editing relay.yaml:  docker kill --signal HUP <container>
+
+FROM scratch
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="stardust-relay"
+LABEL org.opencontainers.image.description="Lightweight DHCP relay agent (RFC 1542/3046)"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.source="https://github.com/driftlevel/stardust"
+
+COPY stardust-relay-${TARGETARCH} /usr/local/bin/stardust-relay
+COPY relay.yaml /etc/stardust/relay.yaml
+
+EXPOSE 67/udp
+
+ENTRYPOINT ["/usr/local/bin/stardust-relay", "-c", "/etc/stardust/relay.yaml"]
