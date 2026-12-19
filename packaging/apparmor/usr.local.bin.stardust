@@ -36,6 +36,10 @@
   /var/lib/stardust/ rw,
   /var/lib/stardust/leases.json rw,
   /var/lib/stardust/leases.json.tmp rwk,
+  #   - ssh_host_key: auto-generated admin TUI host key, used when the
+  #     configured host_key is missing or unreadable (e.g. DynamicUser)
+  /var/lib/stardust/ssh_host_key rw,
+  /var/lib/stardust/ssh_host_key.tmp rw,
 
   # Runtime directory (PID file, sockets)
   /run/stardust/ rw,

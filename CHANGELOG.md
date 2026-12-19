@@ -19,6 +19,11 @@ New per-pool controls for clients using randomized (locally administered) MACs a
 - **`private_mac`**: `allow` (default) | `deny` | `redirect` — refuse private-MAC clients, or steer them to the pool named by `private_mac_redirect` (e.g. `"10.0.99.0/24"`)
 - **`private_mac_dns`**: `allow` | `block` | `append-mac` — suppress DNS records for private-MAC clients, or de-duplicate them by appending the MAC
 - **`generic_hostname_dns`**: `allow` | `block` | `append-mac` — same control for manufacturer-default hostnames (`iPhone`, `MacBook-Air`, `SM-G998B`, …)
+- Documented in `config.yaml` and the README
+
+### SSH Admin TUI
+
+- **Automatic host key**: if `admin_ssh.host_key` is missing or unreadable, an Ed25519 key is generated at `<state_dir>/ssh_host_key` (mode 0600) on first start and its SHA256 fingerprint is logged. The admin TUI now works out of the box under the packaged systemd unit, where `DynamicUser=yes` cannot read a root-only key in `/etc/stardust`
 
 ### DNS Updates
 
@@ -33,6 +38,7 @@ New per-pool controls for clients using randomized (locally administered) MACs a
 ### Packaging
 
 - **Relay packages**: `stardust-relay` now ships in releases as its own `.deb`, `.rpm` and tarball for every architecture, with `/etc/stardust/relay.yaml`, a hardened systemd unit (`DynamicUser`, minimal capabilities, `ProtectSystem=strict`), an OpenRC script with `reload` support, and an AppArmor profile
+- **Relay container image**: `ghcr.io/driftlevel/stardust-relay` (amd64, arm64, riscv64), published alongside the server image
 - **Post-install scripts**: `.deb`/`.rpm` packages load their AppArmor profile and run `systemctl daemon-reload` on install. Services are not enabled automatically
 - **rpm config files**: `config.yaml`, `relay.yaml` and AppArmor profiles are now marked `%config`, so upgrades no longer overwrite local edits
 - **CI** runs the relay unit tests

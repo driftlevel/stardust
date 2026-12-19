@@ -235,6 +235,7 @@ pools:
     dns_update:
       enable:   true
       server:   "127.0.0.1"
+      port:     53                           # optional, default 53
       zone:     "home.lan"
       key_name: "dhcp-update"
       key_file: "/etc/bind/dhcp-update.key"  # leave empty for anonymous updates
@@ -242,6 +243,38 @@ pools:
 
 The reverse zone (`x.y.z.in-addr.arpa`) is derived automatically from the
 pool's subnet prefix length using classful octet boundaries.
+
+### Private MAC and generic hostname policies
+
+Phones and laptops increasingly use a randomized, per-network MAC address
+(the locally administered bit is set: the second hex digit is `2`, `6`, `A` or
+`E`). Many also send a manufacturer-default hostname like `iPhone` or
+`MacBook-Air`. Per-pool settings control how these are handled:
+
+| Field | Values | Effect |
+|-------|--------|--------|
+| `private_mac` | `allow` (default), `deny`, `redirect` | `deny` ignores private-MAC clients; `redirect` allocates them from the pool named in `private_mac_redirect` |
+| `private_mac_redirect` | `"<subnet>/<prefix>"` | Target pool for `redirect`, e.g. `"10.0.99.0/24"` |
+| `private_mac_dns` | `allow` (default), `block`, `append-mac` | DNS records for private-MAC clients |
+| `generic_hostname_dns` | `allow` (default), `block`, `append-mac` | DNS records for generic manufacturer hostnames |
+
+`append-mac` adds the last three MAC octets (`iPhone-a1b2c3`), so several
+devices with the same default name don't overwrite each other's records.
+
+```yaml
+pools:
+  - subnet: "192.168.1.0/24"
+    # ...
+    private_mac: redirect
+    private_mac_redirect: "10.0.99.0/24"   # e.g. a guest/quarantine pool
+    generic_hostname_dns: append-mac
+
+  - subnet: "10.0.99.0/24"
+    # ...
+```
+
+The redirect pool's subnet must be reachable on the same network segment, for
+example as a secondary address or VLAN on the serving interface.
 
 ### SSH admin TUI
 
@@ -279,7 +312,15 @@ admin_ssh:
   authorized_keys: "/etc/stardust/authorized_keys"
 ```
 
-Generate a host key: `ssh-keygen -t ed25519 -f /etc/stardust/ssh_host_key -N ""`
+**Host key:** if `host_key` is missing or unreadable, Stardust generates an
+Ed25519 key at `<state_dir>/ssh_host_key` on first start (mode 0600) and logs its
+SHA256 fingerprint. That's the normal case under the packaged systemd unit:
+`DynamicUser=yes` can't read a root-only key in `/etc/stardust`, but it owns
+`/var/lib/stardust`. To use your own key instead, make it readable by the
+service, or generate one yourself: `ssh-keygen -t ed25519 -f /etc/stardust/ssh_host_key -N ""`
+
+**authorized_keys** contains only public keys; keep it world-readable (0644) so
+the dynamic service user can read it.
 
 ### Lease synchronisation (active-active redundancy)
 
@@ -479,6 +520,18 @@ docker run -d --name stardust \
 
 `--network host` is required — DHCP uses 255.255.255.255 broadcasts that
 cannot cross Docker's default bridge NAT.
+
+The relay agent has its own image:
+
+```bash
+docker run -d --name stardust-relay \
+  --network host \
+  --cap-add NET_BIND_SERVICE \
+  --cap-add NET_RAW \
+  --restart unless-stopped \
+  -v /etc/stardust/relay.yaml:/etc/stardust/relay.yaml:ro \
+  ghcr.io/driftlevel/stardust-relay:latest
+```
 
 ## systemd unit
 

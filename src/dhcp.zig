@@ -2112,7 +2112,15 @@ pub const DHCPServer = struct {
     /// Returns a DHCPNAK packet if the requested IP is invalid.
     fn createAck(self: *Self, request: []const u8) !?[]u8 {
         const req_header: *const DHCPHeader = @ptrCast(@alignCast(request.ptr));
-        const pool = self.selectPool(req_header.giaddr, req_header.ciaddr) orelse return null;
+        var pool = self.selectPool(req_header.giaddr, req_header.ciaddr) orelse return null;
+
+        // Private MAC redirect: the OFFER came from the redirect pool, so the
+        // REQUEST (ciaddr = 0 in SELECTING/INIT-REBOOT) must be validated against
+        // that pool too, or the offered address would be NAKed. Renewals already
+        // land in the redirect pool via ciaddr.
+        if (isPrivateMac(req_header.chaddr[0..6].*) and pool.private_mac == .redirect) {
+            pool = self.findPoolBySubnetPrefix(pool.private_mac_redirect) orelse return null;
+        }
 
         // Option 54: ignore requests directed at a different server.
         if (getServerIdentifier(request)) |sid| {
@@ -4027,6 +4035,78 @@ test "multi-homed: REQUEST accepted with per-interface server identifier" {
 
     // A REQUEST naming the uplink address is for "another server" on this network.
     len = makeRequest(&buf, mac, .{ 10, 0, 0, 50 }, .{ 172, 16, 0, 5 }, null);
+    try std.testing.expect((try server.processPacket(buf[0..len])) == null);
+}
+
+// Private (locally administered) MAC on pool 0 with private_mac: redirect to pool 1.
+fn makeRedirectServer(alloc: std.mem.Allocator, cfg: *config_mod.Config, store: *StateStore) !*DHCPServer {
+    cfg.pools[0].private_mac = .redirect;
+    cfg.pools[0].private_mac_redirect = try alloc.dupe(u8, "10.0.0.0/24");
+    const server = try DHCPServer.create(alloc, cfg, "config.yaml", store, &test_log_level, null);
+    server.server_ip = .{ 192, 168, 1, 5 };
+    return server;
+}
+
+test "private_mac redirect: DISCOVER offers from redirect pool, REQUEST is ACKed" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try makeRedirectServer(alloc, &cfg, store);
+    defer server.deinit();
+
+    const mac = [6]u8{ 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }; // LAA bit set
+    var buf align(4) = [_]u8{0} ** 512;
+
+    var len = makeDiscover(&buf, mac, null);
+    const offer = (try server.processPacket(buf[0..len])) orelse return error.TestUnexpectedResult;
+    defer alloc.free(offer);
+    const oh: *const DHCPHeader = @ptrCast(@alignCast(offer.ptr));
+    try std.testing.expectEqual(@as(u8, 10), oh.yiaddr[0]);
+
+    // SELECTING-state REQUEST: ciaddr = 0, requested IP = offered IP.
+    len = makeRequest(&buf, mac, oh.yiaddr, server.server_ip, null);
+    const ack = (try server.processPacket(buf[0..len])) orelse return error.TestUnexpectedResult;
+    defer alloc.free(ack);
+    try std.testing.expectEqual(MessageType.DHCPACK, DHCPServer.getMessageType(ack).?);
+    const ah: *const DHCPHeader = @ptrCast(@alignCast(ack.ptr));
+    try std.testing.expectEqualSlices(u8, &oh.yiaddr, &ah.yiaddr);
+}
+
+test "private_mac redirect: non-private MAC stays in its own pool" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try makeRedirectServer(alloc, &cfg, store);
+    defer server.deinit();
+
+    var buf align(4) = [_]u8{0} ** 512;
+    const len = makeDiscover(&buf, .{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }, null);
+    const offer = (try server.processPacket(buf[0..len])) orelse return error.TestUnexpectedResult;
+    defer alloc.free(offer);
+    const oh: *const DHCPHeader = @ptrCast(@alignCast(offer.ptr));
+    try std.testing.expectEqual(@as(u8, 192), oh.yiaddr[0]);
+}
+
+test "private_mac deny: DISCOVER and REQUEST ignored" {
+    const alloc = std.testing.allocator;
+    var cfg = try makeTestConfig2Pool(alloc);
+    defer cfg.deinit();
+    cfg.pools[0].private_mac = .deny;
+    const store = try makeTestStore(alloc);
+    defer store.deinit();
+    const server = try DHCPServer.create(alloc, &cfg, "config.yaml", store, &test_log_level, null);
+    defer server.deinit();
+    server.server_ip = .{ 192, 168, 1, 5 };
+
+    const mac = [6]u8{ 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    var buf align(4) = [_]u8{0} ** 512;
+    var len = makeDiscover(&buf, mac, null);
+    try std.testing.expect((try server.processPacket(buf[0..len])) == null);
+    len = makeRequest(&buf, mac, .{ 192, 168, 1, 120 }, server.server_ip, null);
     try std.testing.expect((try server.processPacket(buf[0..len])) == null);
 }
 

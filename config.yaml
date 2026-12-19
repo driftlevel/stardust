@@ -124,6 +124,27 @@ pools:
     #       - "10.0.0.10"
     #     boot_filename: "pxelinux.0"
 
+    # Private (randomized) MAC policy. Phones and laptops increasingly use a
+    # per-network random MAC (locally administered bit set: 2nd hex digit is
+    # 2, 6, A or E). Values:
+    #   allow    (default) treat like any other client
+    #   deny     ignore DISCOVER/REQUEST from private MACs
+    #   redirect allocate from the pool named by private_mac_redirect instead
+    #            (its subnet must be reachable on the same network segment,
+    #            e.g. a secondary address or VLAN on the serving interface)
+    # private_mac: allow
+    # private_mac_redirect: "10.0.99.0/24"
+
+    # DNS record policy for private-MAC clients and for generic
+    # manufacturer-default hostnames (iPhone, MacBook-Air, SM-G998B, Pixel...).
+    # Only matters when dns_update is enabled. Values:
+    #   allow       (default) register the hostname as sent
+    #   block       don't create A/PTR records
+    #   append-mac  append the last 3 MAC octets, e.g. iPhone-a1b2c3, so
+    #               several identical names don't overwrite each other
+    # private_mac_dns: allow
+    # generic_hostname_dns: append-mac
+
     # Per-pool DNS dynamic update configuration (RFC 2136)
     dns_update:
       enable: false
@@ -166,7 +187,8 @@ pools:
 # and global settings. Supports mouse input, keyboard shortcuts, and
 # real-time updates.
 #
-# Generate a host key:  ssh-keygen -t ed25519 -f /etc/stardust/ssh_host_key -N ""
+# Host key: generated automatically in state_dir if host_key is missing or
+# unreadable, or supply your own: ssh-keygen -t ed25519 -f /etc/stardust/ssh_host_key -N ""
 # Add your public key:  cat ~/.ssh/id_ed25519.pub >> /etc/stardust/authorized_keys
 # Connect:              ssh -p 2267 admin@dhcp-server
 # ---------------------------------------------------------------------------

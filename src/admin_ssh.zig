@@ -158,6 +158,79 @@ pub const AdminServer = struct {
         }
     }
 
+    /// File name of the auto-generated host key inside state_dir.
+    const generated_host_key_name = "ssh_host_key";
+
+    /// Return a readable host key path (caller frees).
+    ///
+    /// Uses `configured` when it can be opened. Otherwise falls back to
+    /// `<state_dir>/ssh_host_key`, generating an Ed25519 key there on first use.
+    /// This keeps the admin TUI working under systemd `DynamicUser=yes`, where a
+    /// root-owned 0600 key in /etc/stardust is unreadable but StateDirectory is
+    /// owned by the service user.
+    fn resolveHostKey(allocator: std.mem.Allocator, configured: []const u8, state_dir: []const u8) ![:0]u8 {
+        if (configured.len > 0) {
+            if (std.fs.cwd().openFile(configured, .{})) |f| {
+                f.close();
+                return allocator.dupeZ(u8, configured);
+            } else |err| {
+                log.warn("host key '{s}' is not readable ({s}); falling back to {s}/{s}", .{
+                    configured, @errorName(err), state_dir, generated_host_key_name,
+                });
+            }
+        }
+
+        const fallback = try std.fs.path.joinZ(allocator, &.{ state_dir, generated_host_key_name });
+        errdefer allocator.free(fallback);
+
+        if (std.fs.cwd().openFile(fallback, .{})) |f| {
+            f.close();
+        } else |err| switch (err) {
+            error.FileNotFound => try generateHostKey(allocator, fallback),
+            else => return err,
+        }
+        logHostKeyFingerprint(fallback);
+        return fallback;
+    }
+
+    /// Generate an Ed25519 host key and write it to `path` with mode 0600
+    /// (atomically, via a temp file + rename).
+    fn generateHostKey(allocator: std.mem.Allocator, path: [:0]const u8) !void {
+        var key: c.ssh_key = null;
+        if (c.ssh_pki_generate(c.SSH_KEYTYPE_ED25519, 0, &key) != c.SSH_OK) return error.HostKeyGenerateFailed;
+        defer c.ssh_key_free(key);
+
+        var b64: [*c]u8 = null;
+        if (c.ssh_pki_export_privkey_base64(key, null, null, null, &b64) != c.SSH_OK) return error.HostKeyExportFailed;
+        defer c.ssh_string_free_char(b64);
+        const pem = std.mem.span(b64);
+
+        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+        defer allocator.free(tmp_path);
+        {
+            const f = try std.fs.cwd().createFile(tmp_path, .{ .mode = 0o600, .truncate = true });
+            defer f.close();
+            try f.writeAll(pem);
+            if (pem.len == 0 or pem[pem.len - 1] != '\n') try f.writeAll("\n");
+        }
+        errdefer std.fs.cwd().deleteFile(tmp_path) catch {};
+        try std.fs.cwd().rename(tmp_path, path);
+        log.info("generated new SSH host key {s}", .{path});
+    }
+
+    fn logHostKeyFingerprint(path: [:0]const u8) void {
+        var key: c.ssh_key = null;
+        if (c.ssh_pki_import_privkey_file(path.ptr, null, null, null, &key) != c.SSH_OK) return;
+        defer c.ssh_key_free(key);
+        var hash: [*c]u8 = null;
+        var hlen: usize = 0;
+        if (c.ssh_get_publickey_hash(key, c.SSH_PUBLICKEY_HASH_SHA256, &hash, &hlen) != 0) return;
+        defer c.ssh_clean_pubkey_hash(&hash);
+        const fp = c.ssh_get_fingerprint_hash(c.SSH_PUBLICKEY_HASH_SHA256, hash, hlen) orelse return;
+        defer c.ssh_string_free_char(fp);
+        log.info("SSH host key fingerprint: {s}", .{std.mem.span(fp)});
+    }
+
     /// Thread entry point.
     pub fn run(self: *Self) void {
         self.runInner() catch |err| {
@@ -180,7 +253,7 @@ pub const AdminServer = struct {
 
         // Host key
         {
-            const hk = try self.allocator.dupeZ(u8, self.cfg.admin_ssh.host_key);
+            const hk = try resolveHostKey(self.allocator, self.cfg.admin_ssh.host_key, self.cfg.state_dir);
             defer self.allocator.free(hk);
             _ = c.ssh_bind_options_set(bind, c.SSH_BIND_OPTIONS_HOSTKEY, hk.ptr);
         }
@@ -9652,4 +9725,53 @@ test "naturalLessThan: 25+ digit runs do not overflow" {
     // Leading zeros: numerically equal, tie-broken by total string length.
     try std.testing.expect(naturalLessThan("item-7", "item-007")); // shorter string first
     try std.testing.expect(!naturalLessThan("item-007", "item-7"));
+}
+
+test "resolveHostKey: unreadable configured key falls back to generated key in state_dir" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir);
+    const missing = try std.fs.path.join(alloc, &.{ dir, "does-not-exist" });
+    defer alloc.free(missing);
+
+    const p1 = try AdminServer.resolveHostKey(alloc, missing, dir);
+    defer alloc.free(p1);
+    try std.testing.expect(std.mem.endsWith(u8, p1, "/ssh_host_key"));
+
+    // Private key must not be group/world readable.
+    const st = try std.fs.cwd().statFile(p1);
+    try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), st.mode & 0o777);
+
+    // libssh can load it.
+    var key: c.ssh_key = null;
+    try std.testing.expectEqual(@as(c_int, c.SSH_OK), c.ssh_pki_import_privkey_file(p1.ptr, null, null, null, &key));
+    c.ssh_key_free(key);
+
+    // Second start reuses the same key rather than regenerating.
+    const before = try std.fs.cwd().readFileAlloc(alloc, p1, 4096);
+    defer alloc.free(before);
+    const p2 = try AdminServer.resolveHostKey(alloc, missing, dir);
+    defer alloc.free(p2);
+    const after = try std.fs.cwd().readFileAlloc(alloc, p2, 4096);
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "resolveHostKey: readable configured key is used as-is" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(dir);
+    try tmp.dir.writeFile(.{ .sub_path = "mykey", .data = "placeholder" });
+    const configured = try std.fs.path.join(alloc, &.{ dir, "mykey" });
+    defer alloc.free(configured);
+
+    const p = try AdminServer.resolveHostKey(alloc, configured, dir);
+    defer alloc.free(p);
+    try std.testing.expectEqualStrings(configured, p);
+    // Nothing generated.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("ssh_host_key", .{}));
 }
