@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=nix-env.sh
+. "$(dirname "$0")/nix-env.sh"
+
 PASS='\033[0;32m✓\033[0m'
 FAIL='\033[0;31m✗\033[0m'
 
 # --- Format check ---
 echo "  Checking format..."
-if ! zig fmt --check . 2>&1; then
+if ! in_devshell zig fmt --check . 2>&1; then
     echo -e "  $FAIL Format check failed. Run: zig fmt ."
     exit 1
 fi
@@ -14,7 +17,7 @@ echo -e "  $PASS Format OK"
 
 # --- Compile check ---
 echo "  Building..."
-if ! zig build install 2>&1; then
+if ! in_devshell zig build install 2>&1; then
     echo -e "  $FAIL Build failed."
     exit 1
 fi

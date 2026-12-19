@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=nix-env.sh
+. "$(dirname "$0")/nix-env.sh"
+
 PASS='\033[0;32m✓\033[0m'
 FAIL='\033[0;31m✗\033[0m'
 
 echo "  Running tests before push..."
-if ! zig build test 2>&1; then
+if ! in_devshell zig build test 2>&1; then
     echo -e "  $FAIL Tests failed. Fix before pushing, or use: git push --no-verify"
     exit 1
 fi
