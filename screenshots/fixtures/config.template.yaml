@@ -1,0 +1,62 @@
+# Screenshot fixture config — rendered by ../regen.sh.
+# Placeholders @NAME@ are substituted at runtime; do not edit while regen runs.
+
+listen_address: "127.0.0.1"
+state_dir: "@STATE_DIR@"
+log_level: "info"
+config_writable: false
+
+pools:
+  - subnet: "192.168.1.0/24"
+    router: "192.168.1.1"
+    pool_start: "192.168.1.100"
+    pool_end:   "192.168.1.200"
+    lease_time: 86400
+    domain_name: "home.lan"
+    dns_servers:
+      - "1.1.1.1"
+      - "9.9.9.9"
+    ntp_servers:
+      - "time.cloudflare.com"
+    static_routes:
+      - destination: "10.10.0.0/16"
+        router: "192.168.1.1"
+    mac_classes:
+      - name: "IoT Devices"
+        match: "ac:de:48"
+        lease_time: 7200
+        dns_servers:
+          - "192.168.1.10"
+    reservations:
+      - mac: "aa:bb:cc:11:22:33"
+        ip:  "192.168.1.50"
+        hostname: "nas-primary"
+      - mac: "aa:bb:cc:11:22:44"
+        ip:  "192.168.1.51"
+        hostname: "homelab"
+      - mac: "00:25:90:1a:2b:3c"
+        ip:  "192.168.1.52"
+        hostname: "printer-office"
+        dhcp_options:
+          150: "10.0.0.5"
+
+  - subnet: "10.0.0.0/24"
+    router: "10.0.0.1"
+    pool_start: "10.0.0.100"
+    pool_end:   "10.0.0.200"
+    lease_time: 3600
+    domain_name: "guest.lan"
+    dns_servers:
+      - "1.1.1.1"
+
+admin_ssh:
+  enable: true
+  bind: "127.0.0.1"
+  port: @SSH_PORT@
+  read_only: false
+  host_key: "@HOST_KEY@"
+  authorized_keys: "@AUTH_KEYS@"
+
+metrics:
+  collect: true
+  http_enable: false

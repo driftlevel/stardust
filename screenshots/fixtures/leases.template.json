@@ -1,0 +1,14 @@
+[
+  {"mac":"ac:de:48:01:02:03","ip":"192.168.1.110","hostname":"esp32-livingroom","expires":@EXPIRES_4H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"ac:de:48:0a:0b:0c","ip":"192.168.1.111","hostname":"esp32-bedroom","expires":@EXPIRES_2H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"3c:71:bf:42:13:88","ip":"192.168.1.120","hostname":"laptop-work","expires":@EXPIRES_12H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"f0:18:98:de:ad:01","ip":"192.168.1.121","hostname":"phone-pixel","expires":@EXPIRES_1H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"a4:c3:f0:1f:2e:3d","ip":"192.168.1.122","hostname":"macbook-air","expires":@EXPIRES_4H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"d4:9a:20:55:66:77","ip":"192.168.1.123","hostname":"appletv","expires":@EXPIRES_2D@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"e4:5f:01:88:99:aa","ip":"192.168.1.124","hostname":"raspberrypi","expires":@EXPIRES_12H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"54:bf:64:11:22:33","ip":"192.168.1.125","hostname":"hp-laser","expires":@EXPIRES_4H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"b8:27:eb:0a:bb:cc","ip":"192.168.1.126","hostname":"pi-monitor","expires":@EXPIRES_2D@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"c8:2b:96:11:11:11","ip":"192.168.1.127","hostname":"shellyplug","expires":@EXPIRES_2H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"9c:8e:cd:22:33:44","ip":"10.0.0.110","hostname":"guest-iphone","expires":@EXPIRES_1H@,"client_id":null,"reserved":false,"last_modified":@NOW@},
+  {"mac":"34:23:87:88:77:66","ip":"10.0.0.111","hostname":"visitor-laptop","expires":@EXPIRES_4H@,"client_id":null,"reserved":false,"last_modified":@NOW@}
+]
