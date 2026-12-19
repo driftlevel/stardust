@@ -379,6 +379,56 @@ Optional:
 - `mac_classes`
 - `dns_update`
 
+## Relay agent (stardust-relay)
+
+`stardust-relay` is a small standalone DHCP relay (no SSH/TUI dependencies) for
+forwarding client broadcasts from other subnets to a Stardust server — or any
+RFC 2131 server. Run it on the router or a host attached to each client subnet.
+
+- Downstream interfaces are auto-detected (everything except the interface that
+  routes to the upstream server), or listed explicitly
+- One socket per interface (`SO_BINDTODEVICE`) with the correct `giaddr`
+- Option 82 (RFC 3046) insertion with `replace` / `append` / `drop` / `keep` policy
+- `SIGHUP` reloads upstream servers, Option 82 settings, `max_hops` and log level
+
+It ships as separate packages so the relay host needs nothing else:
+
+| Format | Asset |
+|--------|-------|
+| Debian / Ubuntu / Proxmox | `stardust-relay_<version>_<arch>.deb` |
+| RHEL / Fedora | `stardust-relay-<version>-1.<arch>.rpm` |
+| Anything else | `stardust-relay-<arch>-linux.tar.gz` (binary, `relay.yaml`, systemd unit, OpenRC script, AppArmor profile) |
+
+Packages install `/usr/local/bin/stardust-relay`, `/etc/stardust/relay.yaml`
+(preserved on upgrade), the `stardust-relay` systemd unit and AppArmor profile.
+The service is not started automatically:
+
+```bash
+$EDITOR /etc/stardust/relay.yaml          # set upstream_servers at minimum
+sudo systemctl enable --now stardust-relay
+sudo systemctl reload stardust-relay      # after config edits
+```
+
+Minimal config — see the annotated [`relay.yaml`](relay.yaml):
+
+```yaml
+upstream_servers:
+  - "10.0.0.10"
+```
+
+On OpenRC systems, from the tarball:
+
+```bash
+sudo install -m 755 stardust-relay /usr/local/bin/
+sudo install -m 644 relay.yaml /etc/stardust/
+sudo install -m 755 stardust-relay.openrc /etc/init.d/stardust-relay
+sudo rc-update add stardust-relay default
+sudo rc-service stardust-relay start
+```
+
+On the server side, define a pool for each relayed subnet; Stardust picks the
+pool whose subnet contains the relay's `giaddr`.
+
 ## Compilation
 
 Requires **Zig 0.15.2** and **libssh** (for the SSH admin TUI).
@@ -485,9 +535,14 @@ sudo apparmor_parser -r /etc/apparmor.d/usr.local.bin.stardust
 The profile confines stardust to:
 - Read `/etc/stardust/` (config, keys); write `config.yaml` + `.tmp` only
 - Read-write `/var/lib/stardust/` (leases)
-- Network: UDP (DHCP, sync), TCP (SSH admin, metrics)
+- Network: UDP (DHCP, sync), TCP (SSH admin, metrics), raw ARP/ICMP (conflict probing)
+- Capabilities: `net_bind_service`, `net_raw`
 - DNS resolution via system resolver
 - Denies access to `/home`, `/root`, `/tmp`, `/srv`
+
+The relay has its own profile, `packaging/apparmor/usr.local.bin.stardust-relay`
+(read-only `relay.yaml`, UDP, `/sys/class/net`). The `.deb`/`.rpm` packages load
+both profiles on install.
 
 ### SELinux (RHEL, Fedora, CentOS, Rocky)
 

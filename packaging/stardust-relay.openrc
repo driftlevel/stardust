@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+
+description="Stardust DHCP Relay Agent"
+
+command="/usr/local/bin/stardust-relay"
+command_args="-c /etc/stardust/relay.yaml"
+command_user="root"
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+extra_started_commands="reload"
+
+depend() {
+    need net
+    after firewall
+}
+
+reload() {
+    ebegin "Reloading ${RC_SVCNAME}"
+    start-stop-daemon --signal HUP --pidfile "${pidfile}"
+    eend $?
+}

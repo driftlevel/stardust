@@ -1,0 +1,39 @@
+# AppArmor profile for Stardust DHCP Relay Agent
+# Install: cp usr.local.bin.stardust-relay /etc/apparmor.d/
+# Load:    apparmor_parser -r /etc/apparmor.d/usr.local.bin.stardust-relay
+
+#include <tunables/global>
+
+/usr/local/bin/stardust-relay {
+  #include <abstractions/base>
+
+  # Binary
+  /usr/local/bin/stardust-relay mr,
+
+  # Configuration (read-only; reloaded on SIGHUP)
+  /etc/stardust/ r,
+  /etc/stardust/relay.yaml r,
+
+  # Capabilities — an enforcing profile denies any capability not listed here,
+  # even when systemd grants it via AmbientCapabilities.
+  #   net_bind_service: bind UDP 67
+  #   net_raw:          SO_BINDTODEVICE on per-interface sockets
+  capability net_bind_service,
+  capability net_raw,
+
+  # DHCP over UDP; interface ioctls (SIOCGIFADDR/SIOCGIFINDEX/SIOCGIFFLAGS)
+  network inet dgram,
+
+  # Interface auto-detection
+  /sys/class/net/ r,
+  /sys/devices/**/net/** r,
+
+  # Proc filesystem (routing/interface lookups)
+  @{PROC}/sys/net/** r,
+
+  # Deny everything else
+  deny /home/** rwx,
+  deny /root/** rwx,
+  deny /tmp/** rwx,
+  deny /srv/** rwx,
+}

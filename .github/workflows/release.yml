@@ -113,7 +113,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "DEB_VERSION=${VERSION//-/\~}" >> "$GITHUB_ENV"
+          echo "RPM_VERSION=${VERSION//-/.}" >> "$GITHUB_ENV"
 
+          # --- Server ---
           mkdir -p stage/usr/local/bin
           mkdir -p stage/etc/stardust
           mkdir -p stage/etc/apparmor.d
@@ -128,10 +131,24 @@ jobs:
           cp packaging/selinux/stardust.fc  stage/usr/share/stardust/selinux/
           cp packaging/selinux/stardust.if  stage/usr/share/stardust/selinux/
 
-      - name: Build tarball
+          # --- Relay ---
+          mkdir -p stage-relay/usr/local/bin
+          mkdir -p stage-relay/etc/stardust
+          mkdir -p stage-relay/etc/apparmor.d
+          mkdir -p stage-relay/lib/systemd/system
+
+          cp zig-out/bin/stardust-relay stage-relay/usr/local/bin/stardust-relay
+          cp relay.yaml                 stage-relay/etc/stardust/relay.yaml
+          cp packaging/stardust-relay.service stage-relay/lib/systemd/system/stardust-relay.service
+          cp packaging/apparmor/usr.local.bin.stardust-relay stage-relay/etc/apparmor.d/usr.local.bin.stardust-relay
+
+      - name: Build tarballs
         run: |
+          mkdir -p dist
+
+          # --- Server ---
           TARBALL="stardust-${{ matrix.arch_tag }}-linux.tar.gz"
-          mkdir -p dist pkg/selinux
+          mkdir -p pkg/selinux
           cp stage/usr/local/bin/stardust pkg/
           cp stage/etc/stardust/config.yaml pkg/
           cp packaging/stardust.service pkg/
@@ -141,11 +158,20 @@ jobs:
           cp packaging/selinux/stardust.fc  pkg/selinux/
           cp packaging/selinux/stardust.if  pkg/selinux/
           tar -czf "dist/$TARBALL" -C pkg stardust config.yaml stardust.service stardust.openrc apparmor-profile selinux/
-          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
 
-      - name: Build .deb package
+          # --- Relay ---
+          RELAY_TARBALL="stardust-relay-${{ matrix.arch_tag }}-linux.tar.gz"
+          mkdir -p pkg-relay
+          cp stage-relay/usr/local/bin/stardust-relay pkg-relay/
+          cp relay.yaml pkg-relay/
+          cp packaging/stardust-relay.service pkg-relay/
+          cp packaging/stardust-relay.openrc pkg-relay/
+          cp packaging/apparmor/usr.local.bin.stardust-relay pkg-relay/apparmor-profile
+          tar -czf "dist/$RELAY_TARBALL" -C pkg-relay stardust-relay relay.yaml stardust-relay.service stardust-relay.openrc apparmor-profile
+
+      - name: Build .deb packages
         run: |
-          DEB_VERSION="${VERSION//-/\~}"
+          # fpm marks files under /etc as conffiles by default for deb.
           fpm \
             --input-type dir \
             --output-type deb \
@@ -156,6 +182,7 @@ jobs:
             --url "https://github.com/${{ github.repository }}" \
             --maintainer "Stardust contributors" \
             --license "MIT" \
+            --after-install packaging/scripts/stardust-postinst.sh \
             --package "dist/stardust_${DEB_VERSION}_${{ matrix.deb_arch }}.deb" \
             stage/usr/local/bin/stardust=/usr/local/bin/stardust \
             "stage/etc/stardust/config.yaml=/etc/stardust/config.yaml" \
@@ -165,9 +192,26 @@ jobs:
             "stage/usr/share/stardust/selinux/stardust.fc=/usr/share/stardust/selinux/stardust.fc" \
             "stage/usr/share/stardust/selinux/stardust.if=/usr/share/stardust/selinux/stardust.if"
 
-      - name: Build .rpm package
+          fpm \
+            --input-type dir \
+            --output-type deb \
+            --name stardust-relay \
+            --version "$DEB_VERSION" \
+            --architecture ${{ matrix.deb_arch }} \
+            --description "Lightweight DHCP relay agent (RFC 1542/3046)" \
+            --url "https://github.com/${{ github.repository }}" \
+            --maintainer "Stardust contributors" \
+            --license "MIT" \
+            --after-install packaging/scripts/stardust-relay-postinst.sh \
+            --package "dist/stardust-relay_${DEB_VERSION}_${{ matrix.deb_arch }}.deb" \
+            stage-relay/usr/local/bin/stardust-relay=/usr/local/bin/stardust-relay \
+            "stage-relay/etc/stardust/relay.yaml=/etc/stardust/relay.yaml" \
+            "stage-relay/lib/systemd/system/stardust-relay.service=/lib/systemd/system/stardust-relay.service" \
+            "stage-relay/etc/apparmor.d/usr.local.bin.stardust-relay=/etc/apparmor.d/usr.local.bin.stardust-relay"
+
+      - name: Build .rpm packages
         run: |
-          RPM_VERSION="${VERSION//-/.}"
+          # rpm needs config files declared explicitly, or upgrades overwrite local edits.
           fpm \
             --input-type dir \
             --output-type rpm \
@@ -178,6 +222,9 @@ jobs:
             --url "https://github.com/${{ github.repository }}" \
             --maintainer "Stardust contributors" \
             --license "MIT" \
+            --after-install packaging/scripts/stardust-postinst.sh \
+            --config-files /etc/stardust/config.yaml \
+            --config-files /etc/apparmor.d/usr.local.bin.stardust \
             --package "dist/stardust-${RPM_VERSION}-1.${{ matrix.rpm_arch }}.rpm" \
             stage/usr/local/bin/stardust=/usr/local/bin/stardust \
             "stage/etc/stardust/config.yaml=/etc/stardust/config.yaml" \
@@ -186,6 +233,25 @@ jobs:
             "stage/usr/share/stardust/selinux/stardust.te=/usr/share/stardust/selinux/stardust.te" \
             "stage/usr/share/stardust/selinux/stardust.fc=/usr/share/stardust/selinux/stardust.fc" \
             "stage/usr/share/stardust/selinux/stardust.if=/usr/share/stardust/selinux/stardust.if"
+
+          fpm \
+            --input-type dir \
+            --output-type rpm \
+            --name stardust-relay \
+            --version "$RPM_VERSION" \
+            --architecture ${{ matrix.rpm_arch }} \
+            --description "Lightweight DHCP relay agent (RFC 1542/3046)" \
+            --url "https://github.com/${{ github.repository }}" \
+            --maintainer "Stardust contributors" \
+            --license "MIT" \
+            --after-install packaging/scripts/stardust-relay-postinst.sh \
+            --config-files /etc/stardust/relay.yaml \
+            --config-files /etc/apparmor.d/usr.local.bin.stardust-relay \
+            --package "dist/stardust-relay-${RPM_VERSION}-1.${{ matrix.rpm_arch }}.rpm" \
+            stage-relay/usr/local/bin/stardust-relay=/usr/local/bin/stardust-relay \
+            "stage-relay/etc/stardust/relay.yaml=/etc/stardust/relay.yaml" \
+            "stage-relay/lib/systemd/system/stardust-relay.service=/usr/lib/systemd/system/stardust-relay.service" \
+            "stage-relay/etc/apparmor.d/usr.local.bin.stardust-relay=/etc/apparmor.d/usr.local.bin.stardust-relay"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2

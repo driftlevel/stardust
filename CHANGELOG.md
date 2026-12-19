@@ -32,6 +32,10 @@ New per-pool controls for clients using randomized (locally administered) MACs a
 
 ### Packaging
 
+- **Relay packages**: `stardust-relay` now ships in releases as its own `.deb`, `.rpm` and tarball for every architecture, with `/etc/stardust/relay.yaml`, a hardened systemd unit (`DynamicUser`, minimal capabilities, `ProtectSystem=strict`), an OpenRC script with `reload` support, and an AppArmor profile
+- **Post-install scripts**: `.deb`/`.rpm` packages load their AppArmor profile and run `systemctl daemon-reload` on install. Services are not enabled automatically
+- **rpm config files**: `config.yaml`, `relay.yaml` and AppArmor profiles are now marked `%config`, so upgrades no longer overwrite local edits
+- **CI** runs the relay unit tests
 - **AppArmor profile**: grants `net_bind_service` and `net_raw` capabilities, raw packet/ICMP sockets and `/sys/class/net` reads. Previously the enforced profile (loaded at boot on Debian/Ubuntu/Proxmox) blocked binding port 67
 
 ### Bug Fixes
